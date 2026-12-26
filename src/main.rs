@@ -1,13 +1,18 @@
 // Without this, Windows opens a console window next to the app.
 #![windows_subsystem = "windows"]
 
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use arisuviewer::app::App;
+use arisuviewer::app::{App, SMALLEST_WINDOW, WINDOW_SIZE};
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::{egui, wgpu};
 
 fn main() -> eframe::Result {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let restart = Arc::new(AtomicBool::new(false));
+
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::DX12;
 
@@ -16,8 +21,8 @@ fn main() -> eframe::Result {
             .with_title("Arisuviewer")
             .with_app_id("Arisuviewer")
             .with_icon(Arc::new(icon()))
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([480.0, 270.0]),
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(SMALLEST_WINDOW),
         wgpu_options: WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(setup),
             surface: SurfaceConfig {
@@ -29,7 +34,17 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
-    eframe::run_native("Arisuviewer", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+    let (app_exe, app_restart) = (exe.clone(), restart.clone());
+    let result = eframe::run_native(
+        "Arisuviewer",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc, app_exe, app_restart)?))),
+    );
+    // By now the card is free and the settings are saved, so the new version can take over.
+    if restart.load(Ordering::Acquire) {
+        let _ = Command::new(exe).spawn();
+    }
+    result
 }
 
 /// A play triangle on a rounded square, drawn here to avoid shipping an image file.

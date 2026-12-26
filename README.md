@@ -6,6 +6,7 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Plays the card's own sound through your Windows default output
 - Comes back by itself when the card or your headphones reconnect
 - Keeps sound in step with the picture instead of letting it fall behind
+- Updates itself with one click
 
 It does not record, broadcast to Twitch or YouTube, or add overlays.
 
@@ -18,6 +19,14 @@ You need Windows 10 or 11 and a capture card that Windows sees as a camera, whic
 Get `Arisuviewer.exe` from the [latest release](https://github.com/SoraPlays1/arisuviewer/releases/latest) and double-click it. There is nothing to install.
 
 Windows may warn you the first time, because the app is not signed. Click **More info**, then **Run anyway**.
+
+### Update
+
+When there is a new version, Arisuviewer says so at the top of its window. Click **Update and restart**, and it downloads the new version and opens it. Nothing changes until you click, and **Later** hides the message until the next time you open the app.
+
+To find out, the app asks GitHub for the latest version each time it opens. That request contains the app's version, and nothing about you or your card.
+
+Version 0.2.0 and older cannot update themselves, so download the latest release once.
 
 ### Build from source
 
@@ -54,9 +63,17 @@ Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for
 | "Another program is using…" | Close OBS or any other app showing the card. |
 | "The card's sound is muted in Windows" | Click **Unmute**. |
 | Black picture from a PlayStation | Turn off HDCP in the console's HDMI settings. |
+| "Arisuviewer can't update itself in this folder" | Move `Arisuviewer.exe` to your Desktop, open it there and try again. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |
 
 To check a card in detail, close Arisuviewer and run `cargo run --release --example check`.
+
+## Make a release
+
+1. Raise `version` in `Cargo.toml`.
+2. Run `.\release.ps1`. It tests and builds the app into `dist\`. Try that copy.
+3. Commit, and write what is new in `dist\notes.md`.
+4. Run `.\release.ps1 -Publish`. Everyone is offered the update the next time they open the app.
 
 ## Licence
 

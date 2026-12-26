@@ -6,4 +6,5 @@ pub mod devices;
 pub mod gpu;
 pub mod modes;
 pub mod sync_buffer;
+pub mod update;
 pub mod video;

@@ -1,6 +1,9 @@
 //! The window: the picture, the controls that appear over it, and the messages.
 
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, Sense, ViewportCommand, pos2, vec2,
@@ -11,10 +14,13 @@ use crate::audio::{self, Audio};
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::gpu::Screen;
 use crate::modes::{Mode, menu_modes};
+use crate::update::{self, Failure, Updater};
 use crate::video::{self, Phase, Problem, Video};
 
 /// How long the controls stay after the mouse stops.
 const CONTROLS_STAY: f32 = 2.5;
+/// How long a new version is announced before it only shows together with the controls.
+const OFFER_STAYS: Duration = Duration::from_secs(12);
 
 /// Everything remembered between runs. Windows position and size are remembered by eframe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,6 +42,21 @@ impl Default for Settings {
 }
 
 const SETTINGS: &str = "settings";
+/// Where eframe keeps the window's position and size.
+const WINDOW: &str = "window";
+pub const WINDOW_SIZE: egui::Vec2 = vec2(1280.0, 720.0);
+pub const SMALLEST_WINDOW: egui::Vec2 = vec2(480.0, 270.0);
+
+/// The part of what eframe saves about the window that can be wrong.
+#[derive(Deserialize)]
+struct SavedWindow {
+    normal_geometry: SavedGeometry,
+}
+
+#[derive(Deserialize)]
+struct SavedGeometry {
+    inner_size_points: egui::Vec2,
+}
 
 pub struct App {
     settings: Settings,
@@ -45,11 +66,20 @@ pub struct App {
     /// The card whose sound was last asked for.
     sound_card: Option<Card>,
     menu_open: bool,
+    /// The last saved position and size that can be used again.
+    window: Option<String>,
+    updater: Updater,
+    /// When the window first showed that there is a new version.
+    offered: Option<Instant>,
+    /// Set when the app should open again after closing, to run the version just installed.
+    restart: Arc<AtomicBool>,
 }
 
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        exe: PathBuf,
+        restart: Arc<AtomicBool>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let gpu = cc.wgpu_render_state.as_ref().ok_or("This PC has no DirectX 12 graphics")?;
@@ -57,6 +87,11 @@ impl App {
         let mut settings: Settings =
             cc.storage.and_then(|s| eframe::get_value(s, SETTINGS)).unwrap_or_default();
         settings.volume = settings.volume.clamp(0.0, 1.0);
+
+        let window = cc.storage.and_then(usable_window);
+        if window.is_none() {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW_SIZE));
+        }
 
         let wake = || {
             let ctx = cc.egui_ctx.clone();
@@ -69,6 +104,10 @@ impl App {
             settings,
             sound_card: None,
             menu_open: false,
+            window,
+            updater: Updater::start(exe, wake()),
+            offered: None,
+            restart,
         })
     }
 
@@ -121,24 +160,45 @@ impl App {
         self.menu_open = menu_open;
     }
 
-    fn notice(&self, ctx: &egui::Context, text: &str, can_unmute: bool) {
-        egui::Area::new(Id::unique("notice"))
-            .anchor(Align2::CENTER_TOP, vec2(0.0, 24.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_black_alpha(200))
-                    .corner_radius(8.0)
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(text).size(16.0).color(Color32::WHITE));
-                            if can_unmute && ui.button("Unmute").clicked() {
-                                self.audio.unmute_input();
-                            }
-                        });
-                    });
-            });
+    /// Offers a new version. `quiet` hides the offer while someone is playing.
+    fn update_notice(&mut self, ctx: &egui::Context, top: f32, quiet: bool) {
+        let status = self.updater.status();
+        let (text, button) = match &status {
+            update::Status::Nothing => return,
+            update::Status::Available { version } => {
+                let since = self.offered.get_or_insert_with(Instant::now);
+                if quiet && since.elapsed() > OFFER_STAYS {
+                    return;
+                }
+                (format!("Arisuviewer {version} is available."), Some("Update and restart"))
+            }
+            update::Status::Downloading { percent } => {
+                (format!("Downloading the update… {percent}%"), None)
+            }
+            update::Status::Failed(Failure::Download) => (
+                "The update didn't download. Check your internet connection.".into(),
+                Some("Try again"),
+            ),
+            update::Status::Failed(Failure::Folder) => (
+                "Arisuviewer can't update itself in this folder. Move it to your Desktop.".into(),
+                Some("Try again"),
+            ),
+            update::Status::Installed => {
+                self.restart.store(true, Ordering::Release);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ("Restarting…".into(), None)
+            }
+        };
+        notice(ctx, Id::unique("update"), top, &text, |ui| {
+            if let Some(button) = button {
+                if ui.button(button).clicked() {
+                    self.updater.install();
+                }
+                if ui.button("Later").clicked() {
+                    self.updater.dismiss();
+                }
+            }
+        });
     }
 
     fn card_menu(&mut self, ui: &mut egui::Ui, status: &video::Status) -> bool {
@@ -235,6 +295,7 @@ impl eframe::App for App {
             ui.painter().image(image, fit(size, area), uv, Color32::WHITE);
         }
 
+        let mut notices_end = 24.0;
         if let Some((title, hint)) = message(&status) {
             let middle = area.center();
             let font = FontId::proportional;
@@ -242,8 +303,13 @@ impl eframe::App for App {
             painter.text(middle, Align2::CENTER_BOTTOM, title, font(26.0), Color32::WHITE);
             let below = middle + vec2(0.0, 10.0);
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
-        } else if let Some(notice) = sound_notice(&sound) {
-            self.notice(&ctx, notice, sound.input_muted);
+        } else if let Some(text) = sound_notice(&sound) {
+            let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
+                if sound.input_muted && ui.button("Unmute").clicked() {
+                    self.audio.unmute_input();
+                }
+            });
+            notices_end = area.bottom() + 8.0;
         }
 
         let idle = ctx.input(|i| {
@@ -256,8 +322,9 @@ impl eframe::App for App {
         let bar_id = Id::unique("controls");
         let on_bar = ctx
             .layer_id_at(ctx.pointer_latest_pos().unwrap_or_default())
-            .is_some_and(|layer| layer.id == bar_id);
+            .is_some_and(|layer| layer.id == bar_id || layer.id == Id::unique("update"));
         let wanted = !live || self.menu_open || on_bar || idle < CONTROLS_STAY;
+        self.update_notice(&ctx, notices_end, !wanted);
         let opacity = ctx.animate_bool(Id::unique("controls shown"), wanted);
         if opacity > 0.0 {
             egui::Area::new(bar_id)
@@ -284,6 +351,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS, &self.settings);
+        keep_usable_window(storage, &mut self.window);
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -291,8 +359,54 @@ impl eframe::App for App {
     }
 }
 
+/// eframe saves a minimised window as having no size, which would open as a speck next time.
+fn usable_window(storage: &dyn eframe::Storage) -> Option<String> {
+    let window: SavedWindow = eframe::get_value(storage, WINDOW)?;
+    let size = window.normal_geometry.inner_size_points;
+    if size.min_elem() < SMALLEST_WINDOW.min_elem() / 2.0 {
+        return None;
+    }
+    storage.get_string(WINDOW)
+}
+
+/// Puts back the last usable window when the one just saved is not.
+fn keep_usable_window(storage: &mut dyn eframe::Storage, last: &mut Option<String>) {
+    if let Some(window) = usable_window(storage) {
+        *last = Some(window);
+    } else if let Some(window) = last {
+        storage.set_string(WINDOW, window.clone());
+    }
+}
+
 fn is_fullscreen(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// A line of text with buttons, `top` points below the window's top edge. Returns its area.
+fn notice(
+    ctx: &egui::Context,
+    id: Id,
+    top: f32,
+    text: &str,
+    buttons: impl FnOnce(&mut egui::Ui),
+) -> Rect {
+    egui::Area::new(id)
+        .anchor(Align2::CENTER_TOP, vec2(0.0, top))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_black_alpha(200))
+                .corner_radius(8.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(text).size(16.0).color(Color32::WHITE));
+                        buttons(ui);
+                    });
+                });
+        })
+        .response
+        .rect
 }
 
 /// A drop-down menu. Returns whether it is open.
@@ -363,7 +477,39 @@ fn sound_notice(sound: &audio::Status) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+
+    #[derive(Default)]
+    struct Saved(HashMap<String, String>);
+
+    impl eframe::Storage for Saved {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// Both values are what eframe 0.38 really saved, before and after closing while minimised.
+    #[test]
+    fn closing_while_minimised_keeps_the_window_size() {
+        let good = "(normal_geometry:(outer_position_pixels:Some((x:234.0,y:234.0)),scale_factor:1.0,inner_size_points:(x:1280.0,y:720.0)),fullscreen:false,maximized:true)";
+        let bad = "(normal_geometry:(outer_position_pixels:Some((x:0.0,y:0.0)),scale_factor:1.0,inner_size_points:(x:64.0,y:64.0)),fullscreen:false,maximized:false)";
+        let (mut storage, mut last) = (Saved::default(), None);
+        storage.0.insert(WINDOW.into(), good.into());
+        keep_usable_window(&mut storage, &mut last);
+        storage.0.insert(WINDOW.into(), bad.into());
+        assert_eq!(usable_window(&storage), None);
+        keep_usable_window(&mut storage, &mut last);
+        assert_eq!(storage.0[WINDOW], good);
+    }
 
     #[test]
     fn picture_keeps_its_shape() {
