@@ -4,13 +4,14 @@
 //! Sound is kept muted.
 //!
 //! Options: `--seconds N`, `--save FILE` to keep one picture as the card sent it, and
-//! `--mode WIDTHxHEIGHT@FPS` with an optional `:mjpeg` or `:nv12`.
+//! `--mode WIDTHxHEIGHT@FPS` with an optional `:mjpeg` or `:nv12`. `--device NAME` checks that card
+//! or webcam instead of the one that looks like a capture card.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use arisuviewer::audio::Audio;
-use arisuviewer::devices::SoundChoice;
+use arisuviewer::devices::{SavedCard, SoundChoice};
 use arisuviewer::modes::{Mode, PixelFormat, menu_modes};
 use arisuviewer::video::{Layout, Phase, Video};
 
@@ -22,10 +23,13 @@ fn main() {
     let seconds: u64 = option("--seconds").and_then(|s| s.parse().ok()).unwrap_or(8);
     let mode = option("--mode").map(|text| parse_mode(text).expect("use WIDTHxHEIGHT@FPS"));
 
+    let device =
+        option("--device").map(|name| SavedCard { name: name.into(), link: String::new() });
+
     let started = Instant::now();
     let (wake, woken) = std::sync::mpsc::channel();
     let wake = Mutex::new(wake);
-    let video = Video::start(None, mode, move || {
+    let video = Video::start(device, mode, move || {
         let _ = wake.lock().unwrap().send(());
     });
     let audio = Audio::start(SoundChoice::Auto, 1.0, true, || {}).expect("audio");

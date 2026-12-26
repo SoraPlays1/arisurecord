@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arisuviewer::NAME;
 use arisuviewer::app::{App, SMALLEST_WINDOW, WINDOW_SIZE};
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::{egui, wgpu};
@@ -18,8 +19,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Arisuviewer")
-            .with_app_id("Arisuviewer")
+            .with_title(NAME)
+            .with_app_id(NAME)
             .with_icon(Arc::new(icon()))
             .with_inner_size(WINDOW_SIZE)
             .with_min_inner_size(SMALLEST_WINDOW),
@@ -36,7 +37,7 @@ fn main() -> eframe::Result {
     };
     let (app_exe, app_restart) = (exe.clone(), restart.clone());
     let result = eframe::run_native(
-        "Arisuviewer",
+        NAME,
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc, app_exe, app_restart)?))),
     );

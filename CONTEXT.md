@@ -24,6 +24,26 @@ _Avoid_: Filter, shader, reshade
 A named set of Effect strengths that the user can pick in one click.
 _Avoid_: Preset, theme, profile
 
+**Camera**:
+The picture of the player that is shown together with the Feed. It is either a webcam or a Model.
+_Avoid_: Facecam, overlay
+
+**Model**:
+An animated character that stands in for the player, sent by another program such as VTube Studio. Everything around it is see-through.
+_Avoid_: Avatar, sprite
+
+**Layout**:
+A picture made by the user that surrounds the Feed. The Feed always adjusts itself to the Layout, never the other way around.
+_Avoid_: Scene, overlay, theme, skin
+
+**Opening**:
+A see-through window in a Layout. The largest one is for the Feed, and the Camera can go in another.
+_Avoid_: Hole, slot, cutout
+
+**Place**:
+One of nine spots where the user can put the Camera when it is not in an Opening: the corners, the edges and the middle.
+_Avoid_: Position, anchor
+
 **Share**:
 Showing the Viewer to other people in a Discord call. It is not recording and not a public broadcast.
 _Avoid_: Stream, broadcast, go live

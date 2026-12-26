@@ -7,9 +7,10 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Comes back by itself when the card or your headphones reconnect
 - Keeps sound in step with the picture instead of letting it fall behind
 - Can sharpen the picture, change its colors, or make it look like an old TV
+- Shows your webcam or VTube Studio model with the game, and fits the game into your own stream layout
 - Updates itself with one click
 
-It does not record, broadcast to Twitch or YouTube, or add overlays.
+It does not record, and it does not broadcast to Twitch or YouTube.
 
 ## Run it
 
@@ -43,7 +44,7 @@ The finished program is `target\release\arisuviewer.exe`. It is a single file th
 
 ## Use it
 
-Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, mute, volume and full screen.
+Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, layout, mute, volume and full screen.
 
 | Key | Action |
 |---|---|
@@ -57,6 +58,25 @@ Move the mouse to see the controls. From left to right they choose the card, the
 Click **Effects** and pick a look: **Crisp**, **Vivid**, **Cinematic**, **Dreamy** or **Retro TV**. Move the sliders to adjust it or to make your own. The app remembers your choice, and friends in Discord see it too.
 
 These effects work like ReShade's, but they are built in, so ReShade presets cannot be loaded. ReShade effects that need depth, such as added shadows, are not possible with a capture card, because it only sends the finished picture.
+
+### Add your webcam or VTube Studio model
+
+1. Click **Layout** and choose your webcam or **VTube Studio (Spout2)**.
+2. Click a spot in the small grid: a corner, an edge or the middle.
+3. Move the **Size** slider. Tick **Keep the camera off the game** if the game should shrink to make room.
+
+The app remembers your camera and turns it on again the next time you open it. Choose **None** to turn it off.
+
+For VTube Studio, turn on **Spout2** in its settings. To see only your model, choose its **Color Picker** background, set the color to black and turn on **Transparent in capture**. Other programs that share a picture through Spout2 appear in the same list while they are running.
+
+### Use your own stream layout
+
+Click **Layout**, then **Add a layout…**, and choose a picture. A PNG of 1920 × 1080 works best, and JPG and WebP work too.
+
+- **With see-through windows:** the game fits itself into the largest one. Your camera goes into the one that is shaped most like a camera, and you can move it to another window or a corner.
+- **Without see-through windows:** the picture becomes the background, with the game on top.
+
+You can add as many layouts as you like and switch between them. **Open folder** shows them in Explorer, where you can rename, remove or share them. Moving pictures such as GIFs and videos are not supported.
 
 ### Show it in Discord
 
@@ -72,9 +92,12 @@ Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for
 | "The card's sound is muted in Windows" | Click **Unmute**. |
 | Black picture from a PlayStation | Turn off HDCP in the console's HDMI settings. |
 | "Arisuviewer can't update itself in this folder" | Move `Arisuviewer.exe` to your Desktop, open it there and try again. |
+| VTube Studio does not appear | Turn on Spout2 in VTube Studio. On a laptop with two graphics chips, make both programs use the same one in **Settings > System > Display > Graphics**. |
+| My model has a colored background | In VTube Studio, choose the **Color Picker** background and turn on **Transparent in capture**. |
+| The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |
 
-To check a card in detail, close Arisuviewer and run `cargo run --release --example check`.
+To check a card in detail, close Arisuviewer and run `cargo run --release --example check`. Add `-- --device "NAME"` to check a webcam.
 
 ## Make a release
 

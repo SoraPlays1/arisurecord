@@ -1,6 +1,6 @@
 //! The window: the picture, the controls that appear over it, and the messages.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -8,22 +8,30 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, Sense, ViewportCommand, pos2, vec2,
 };
+use eframe::egui_wgpu::RenderState;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Audio};
+use crate::camera::{Camera, CameraChoice};
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::effects::{Amounts, Effects, LOOKS};
-use crate::gpu::Screen;
+use crate::gpu::{Screen, Sheet};
+use crate::layout::{Layout, Picture, Scene, Spot, arrange};
+use crate::layout_menu::{self, Choices, Request};
+use crate::library::{Event, Library};
 use crate::modes::{Mode, menu_modes};
+use crate::spout;
 use crate::update::{self, Failure, Updater};
 use crate::video::{self, Phase, Problem, Video};
 
 /// How long the controls stay after the mouse stops.
 const CONTROLS_STAY: f32 = 2.5;
 /// Room for all the controls on one line, with a long card name.
-const CONTROLS_WIDTH: f32 = 960.0;
+const CONTROLS_WIDTH: f32 = 1030.0;
 /// How long a new version is announced before it only shows together with the controls.
 const OFFER_STAYS: Duration = Duration::from_secs(12);
+/// How long a new camera picture waits for the game's next one, so that one drawing shows both.
+const CAMERA_WAITS: Duration = Duration::from_millis(20);
 
 /// Everything remembered between runs. Windows position and size are remembered by eframe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +45,7 @@ struct Settings {
     volume: f32,
     muted: bool,
     effects: Effects,
+    layout: Layout,
 }
 
 impl Default for Settings {
@@ -48,6 +57,7 @@ impl Default for Settings {
             volume: 1.0,
             muted: false,
             effects: Effects::default(),
+            layout: Layout::default(),
         }
     }
 }
@@ -74,6 +84,9 @@ pub struct App {
     video: Video,
     audio: Audio,
     screen: Screen,
+    camera: Option<Camera>,
+    library: Library,
+    frame: LayoutPicture,
     /// The card whose sound was last asked for.
     sound_card: Option<Card>,
     menu_open: bool,
@@ -104,6 +117,8 @@ impl App {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW_SIZE));
         }
 
+        let folder = eframe::storage_dir(crate::NAME).unwrap_or_default().with_file_name("layouts");
+
         let wake = || {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -112,6 +127,9 @@ impl App {
             video: Video::start(settings.card.clone(), settings.mode, wake()),
             audio: Audio::start(settings.sound.clone(), settings.volume, settings.muted, wake())?,
             screen: Screen::new(&gpu.device),
+            camera: None,
+            library: Library::new(folder, wake()),
+            frame: LayoutPicture::default(),
             settings,
             sound_card: None,
             menu_open: false,
@@ -154,6 +172,7 @@ impl App {
             menu_open |= self.mode_menu(ui, status);
             menu_open |= self.sound_menu(ui, status, sound);
             menu_open |= self.effects_menu(ui);
+            menu_open |= self.layout_menu(ui, status);
 
             let icon = if self.settings.muted { "🔇" } else { "🔊" };
             if ui.button(icon).on_hover_text("Mute (M)").clicked() {
@@ -230,6 +249,9 @@ impl App {
             for card in &status.cards {
                 let chosen = Some(&card.link) == current;
                 if ui.selectable_label(chosen, &card.name).clicked() && !chosen {
+                    // One device cannot be the game and the camera at once.
+                    let camera = &mut self.settings.layout.camera;
+                    camera.take_if(|camera| camera.is(card));
                     self.settings.card = Some(card.into());
                     self.settings.mode = None;
                     self.video.use_card(self.settings.card.clone(), None);
@@ -260,6 +282,120 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| effects_panel(ui, &mut self.settings.effects))
             .is_some()
+    }
+
+    fn layout_menu(&mut self, ui: &mut egui::Ui, status: &video::Status) -> bool {
+        let button = ui.button("Layout").on_hover_text("Camera, VTube Studio and stream layouts");
+        let mut request = None;
+        let open = egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let webcams =
+                    status.cards.iter().filter(|card| status.card.as_ref() != Some(*card));
+                let mut cameras: Vec<CameraChoice> =
+                    webcams.map(|card| CameraChoice::Webcam(card.into())).collect();
+                cameras.push(CameraChoice::vtube_studio());
+                for sender in spout::senders().into_iter().map(CameraChoice::Spout) {
+                    if !cameras.contains(&sender) {
+                        cameras.push(sender);
+                    }
+                }
+                let choices = Choices {
+                    cameras,
+                    layouts: self.library.names(),
+                    picture: self.frame.picture(),
+                    camera_problem: self.camera.as_ref().and_then(Camera::problem),
+                    layout_problem: self.frame.problem.as_deref(),
+                };
+                request = layout_menu::panel(ui, &mut self.settings.layout, &choices);
+            })
+            .is_some();
+        match request {
+            Some(Request::AddLayout) => {
+                self.frame.problem = None;
+                self.library.add();
+            }
+            Some(Request::ShowFolder) => self.library.show_folder(),
+            None => {}
+        }
+        open
+    }
+
+    /// Starts and stops the camera as chosen, and fetches its newest picture.
+    fn refresh_camera(&mut self, ctx: &egui::Context, gpu: &RenderState) {
+        let chosen = self.settings.layout.camera.as_ref();
+        if self.camera.as_ref().map(Camera::choice) != chosen {
+            if let Some(camera) = self.camera.take() {
+                camera.stop(gpu);
+            }
+            self.camera = chosen.map(|choice| {
+                let ctx = ctx.clone();
+                let wake = move || ctx.request_repaint_after(CAMERA_WAITS);
+                Camera::start(choice.clone(), &gpu.device, wake)
+            });
+        }
+        if let Some(camera) = &mut self.camera {
+            camera.refresh(gpu);
+        }
+    }
+
+    /// Loads the chosen layout picture.
+    fn refresh_layout(&mut self, gpu: &RenderState) {
+        for event in self.library.events() {
+            match event {
+                Event::Added(name) => {
+                    layout_menu::choose(&mut self.settings.layout, Some(&name));
+                    // The same name can now be another picture.
+                    self.frame.clear(gpu);
+                }
+                Event::NotAdded(problem) => self.frame.problem = Some(problem),
+                Event::Opened(name, picture) => self.frame.opened(gpu, &name, picture),
+            }
+        }
+        if self.frame.name != self.settings.layout.picture {
+            self.frame.clear(gpu);
+            self.frame.name = self.settings.layout.picture.clone();
+            if let Some(name) = &self.frame.name {
+                self.library.open(name.clone());
+            }
+        }
+    }
+
+    /// Draws the layout, the game and the camera, and returns where they are.
+    fn draw(&self, painter: &egui::Painter, live: bool) -> Scene {
+        let window = painter.clip_rect();
+        let game = self.screen.image();
+        let camera = self.camera.as_ref().and_then(Camera::view);
+        let size = game.map_or(vec2(1920.0, 1080.0), |(_, size)| size);
+        let shape = camera.map(|(_, shape)| shape);
+        let scene = arrange(window, size, shape, &self.settings.layout, self.frame.picture());
+
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let show = |image, spot: Spot| {
+            painter.with_clip_rect(spot.clip).image(image, spot.rect, whole, Color32::WHITE);
+        };
+        let layout = self.frame.sheet.as_ref().map(|sheet| sheet.image().0);
+        let canvas = Spot { rect: scene.canvas, clip: scene.canvas };
+        let has_openings = self.frame.picture().is_some_and(|p| !p.openings.is_empty());
+        if let Some(layout) = layout.filter(|_| !has_openings) {
+            show(layout, canvas);
+        }
+        if let Some((game, _)) = game.filter(|_| live) {
+            show(game, scene.game);
+        } else {
+            painter.rect_filled(scene.game.rect.intersect(scene.game.clip), 0.0, Color32::BLACK);
+        }
+        let camera = camera.zip(scene.camera).map(|((image, _), spot)| (image, spot));
+        if let Some((image, spot)) = camera.filter(|_| scene.camera_behind) {
+            show(image, spot);
+        }
+        if let Some(layout) = layout.filter(|_| has_openings) {
+            show(layout, canvas);
+        }
+        if let Some((image, spot)) = camera.filter(|_| !scene.camera_behind) {
+            show(image, spot);
+        }
+        scene
     }
 
     fn choose_mode(&mut self, mode: Option<Mode>) {
@@ -294,9 +430,13 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let (Some(picture), Some(gpu)) = (self.video.take_picture(), frame.wgpu_render_state()) {
-            self.screen.show(gpu, &picture, &self.settings.effects);
-            self.video.recycle(picture);
+        if let Some(gpu) = frame.wgpu_render_state() {
+            if let Some(picture) = self.video.take_picture() {
+                self.screen.show(gpu, &picture, &self.settings.effects);
+                self.video.recycle(picture);
+            }
+            self.refresh_camera(ctx, gpu);
+            self.refresh_layout(gpu);
         }
         self.shortcuts(ctx);
     }
@@ -317,14 +457,11 @@ impl eframe::App for App {
         if ui.interact(area, Id::unique("picture"), Sense::click()).double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(&ctx)));
         }
-        if let (true, Some((image, size))) = (live, self.screen.image()) {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(image, fit(size, area), uv, Color32::WHITE);
-        }
+        let scene = self.draw(&ui.painter().with_clip_rect(area), live);
 
         let mut notices_end = 24.0;
         if let Some((title, hint)) = message(&status) {
-            let middle = area.center();
+            let middle = scene.game.clip.center();
             let font = FontId::proportional;
             let painter = ui.painter();
             painter.text(middle, Align2::CENTER_BOTTOM, title, font(26.0), Color32::WHITE);
@@ -383,6 +520,45 @@ impl eframe::App for App {
 
     fn persist_egui_memory(&self) -> bool {
         false
+    }
+}
+
+/// The layout picture on the graphics card.
+#[derive(Default)]
+struct LayoutPicture {
+    /// The layout that was last asked for, which may still be loading.
+    name: Option<PathBuf>,
+    /// Its pixels are gone, because the graphics card has them.
+    picture: Option<Picture>,
+    sheet: Option<Sheet>,
+    problem: Option<String>,
+}
+
+impl LayoutPicture {
+    fn picture(&self) -> Option<&Picture> {
+        self.picture.as_ref()
+    }
+
+    fn opened(&mut self, gpu: &RenderState, name: &Path, picture: Result<Picture, String>) {
+        // Another layout may have been chosen while this one was loading.
+        if self.name.as_deref() != Some(name) {
+            return;
+        }
+        match picture {
+            Ok(mut picture) => {
+                let pixels = std::mem::take(&mut picture.pixels);
+                let size = (picture.size.x as u32, picture.size.y as u32);
+                Sheet::show(&mut self.sheet, gpu, size, false, &pixels);
+                self.picture = Some(picture);
+            }
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
+    fn clear(&mut self, gpu: &RenderState) {
+        if let Some(sheet) = std::mem::take(self).sheet {
+            sheet.free(gpu);
+        }
     }
 }
 
@@ -490,12 +666,6 @@ fn effects_panel(ui: &mut egui::Ui, effects: &mut Effects) {
     }
 }
 
-/// The largest centred area with the picture's shape.
-fn fit(picture: egui::Vec2, area: Rect) -> Rect {
-    let scale = (area.width() / picture.x).min(area.height() / picture.y);
-    Rect::from_center_size(area.center(), picture * scale)
-}
-
 /// What to say in place of the picture, as a title and a hint.
 fn message(status: &video::Status) -> Option<(String, String)> {
     let name = status.card.as_ref().map_or("your capture card", |c| c.name.as_str());
@@ -582,20 +752,6 @@ mod tests {
         assert_eq!(storage.0[WINDOW], good);
     }
 
-    #[test]
-    fn picture_keeps_its_shape() {
-        let tall = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1200.0));
-        assert_eq!(
-            fit(vec2(1920.0, 1080.0), tall),
-            Rect::from_min_size(pos2(0.0, 150.0), vec2(1600.0, 900.0))
-        );
-        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(2000.0, 900.0));
-        assert_eq!(
-            fit(vec2(1920.0, 1080.0), wide),
-            Rect::from_min_size(pos2(200.0, 0.0), vec2(1600.0, 900.0))
-        );
-    }
-
     /// Settings saved by version 0.3.0, which had no effects.
     #[test]
     fn older_settings_still_load() {
@@ -606,6 +762,7 @@ mod tests {
         let expected = Settings { volume: 0.5, muted: true, ..Settings::default() };
         assert_eq!(settings, expected);
         assert!(!settings.effects.on);
+        assert_eq!(settings.layout, Layout::default());
     }
 
     /// Drags across every row of the effects panel, as a mouse would.

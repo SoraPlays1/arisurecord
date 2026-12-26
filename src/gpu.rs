@@ -126,6 +126,15 @@ impl Screen {
         Some(if self.with_effects { &planes.stage.output } else { &planes.plain })
     }
 
+    /// Frees what the window's renderer holds for this.
+    pub fn free(self, gpu: &RenderState) {
+        if let Some(planes) = self.planes {
+            let mut renderer = gpu.renderer.write();
+            renderer.free_texture(&planes.plain_id);
+            renderer.free_texture(&planes.stage_id);
+        }
+    }
+
     /// Uploads and converts a new picture, and puts the effects on it.
     pub fn show(&mut self, gpu: &RenderState, picture: &Picture, effects: &Effects) {
         let (width, height, layout) = (picture.width, picture.height, picture.layout);
@@ -227,6 +236,56 @@ impl Screen {
             stage,
             stage_id,
         });
+    }
+}
+
+/// A picture that needs no conversion and can be partly see-through. Its colours must already be
+/// multiplied by alpha.
+pub struct Sheet {
+    texture: wgpu::Texture,
+    id: egui::TextureId,
+}
+
+impl Sheet {
+    /// Puts a picture in `sheet`, which is replaced if the size or byte order changed.
+    pub fn show(
+        sheet: &mut Option<Self>,
+        gpu: &RenderState,
+        (width, height): (u32, u32),
+        blue_first: bool,
+        data: &[u8],
+    ) {
+        let format = if blue_first {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let fits = sheet.as_ref().is_some_and(|sheet| {
+            let texture = &sheet.texture;
+            (texture.width(), texture.height(), texture.format()) == (width, height, format)
+        });
+        if !fits {
+            if let Some(old) = sheet.take() {
+                old.free(gpu);
+            }
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let texture = texture(&gpu.device, width, height, format, usage);
+            let view = texture.create_view(&Default::default());
+            let linear = wgpu::FilterMode::Linear;
+            let id = gpu.renderer.write().register_native_texture(&gpu.device, &view, linear);
+            *sheet = Some(Self { texture, id });
+        }
+        if let Some(sheet) = sheet {
+            upload(&gpu.queue, &sheet.texture, data, width * 4);
+        }
+    }
+
+    pub fn image(&self) -> (egui::TextureId, egui::Vec2) {
+        (self.id, egui::vec2(self.texture.width() as f32, self.texture.height() as f32))
+    }
+
+    pub fn free(self, gpu: &RenderState) {
+        gpu.renderer.write().free_texture(&self.id);
     }
 }
 
