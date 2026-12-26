@@ -9,10 +9,10 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cardview::audio::Audio;
-use cardview::devices::SoundChoice;
-use cardview::modes::{Mode, PixelFormat, menu_modes};
-use cardview::video::{Layout, Phase, Video};
+use arisuviewer::audio::Audio;
+use arisuviewer::devices::SoundChoice;
+use arisuviewer::modes::{Mode, PixelFormat, menu_modes};
+use arisuviewer::video::{Layout, Phase, Video};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

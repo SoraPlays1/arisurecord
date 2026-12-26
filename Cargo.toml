@@ -1,11 +1,11 @@
 [package]
-name = "cardview"
-version = "0.1.0"
+name = "arisuviewer"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A lightweight capture card viewer for Windows"
 license = "MIT"
-default-run = "cardview"
+default-run = "arisuviewer"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "persistence"] }

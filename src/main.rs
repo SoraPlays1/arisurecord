@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cardview::app::App;
+use arisuviewer::app::App;
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::{egui, wgpu};
 
@@ -13,8 +13,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CardView")
-            .with_app_id("CardView")
+            .with_title("Arisuviewer")
+            .with_app_id("Arisuviewer")
             .with_icon(Arc::new(icon()))
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([480.0, 270.0]),
@@ -29,7 +29,7 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
-    eframe::run_native("CardView", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
+    eframe::run_native("Arisuviewer", options, Box::new(|cc| Ok(Box::new(App::new(cc)?))))
 }
 
 /// A play triangle on a rounded square, drawn here to avoid shipping an image file.

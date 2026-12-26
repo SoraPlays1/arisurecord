@@ -68,6 +68,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arisuviewer"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "pollster",
+ "serde",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,17 +197,6 @@ dependencies = [
  "rustix 0.38.44",
  "slab",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "cardview"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "pollster",
- "serde",
- "windows 0.101.0",
- "windows-core 0.101.0",
 ]
 
 [[package]]

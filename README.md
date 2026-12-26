@@ -1,4 +1,4 @@
-# CardView
+# Arisuviewer
 
 Shows your capture card's picture and sound on your PC, and nothing else. It is a lightweight alternative to opening OBS just to play a console on your monitor or show it to friends in Discord.
 
@@ -15,7 +15,7 @@ You need Windows 10 or 11 and a capture card that Windows sees as a camera, whic
 
 ### Download
 
-Get `CardView.exe` from the [latest release](https://github.com/SoraPlays1/cardview/releases/latest) and double-click it. There is nothing to install.
+Get `Arisuviewer.exe` from the [latest release](https://github.com/SoraPlays1/arisuviewer/releases/latest) and double-click it. There is nothing to install.
 
 Windows may warn you the first time, because the app is not signed. Click **More info**, then **Run anyway**.
 
@@ -29,7 +29,7 @@ Windows may warn you the first time, because the app is not signed. Click **More
    cargo run --release
    ```
 
-The finished program is `target\release\cardview.exe`. It is a single file that you can copy anywhere.
+The finished program is `target\release\arisuviewer.exe`. It is a single file that you can copy anywhere.
 
 ## Use it
 
@@ -43,9 +43,9 @@ Move the mouse to see the controls. From left to right they choose the card, the
 
 ### Show it in Discord
 
-In a call, choose **Share Your Screen**, pick the **CardView** window rather than the whole screen, and leave sound sharing on.
+In a call, choose **Share Your Screen**, pick the **Arisuviewer** window rather than the whole screen, and leave sound sharing on.
 
-Friends hear what CardView plays, so muting CardView probably mutes it for them too.
+Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for them too.
 
 ## If something is wrong
 
@@ -56,7 +56,7 @@ Friends hear what CardView plays, so muting CardView probably mutes it for them 
 | Black picture from a PlayStation | Turn off HDCP in the console's HDMI settings. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |
 
-To check a card in detail, close CardView and run `cargo run --release --example check`.
+To check a card in detail, close Arisuviewer and run `cargo run --release --example check`.
 
 ## Licence
 

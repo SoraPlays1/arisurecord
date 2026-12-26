@@ -1,4 +1,4 @@
-//! CardView: shows a capture card's picture and sound on this PC.
+//! Arisuviewer: shows a capture card's picture and sound on this PC.
 
 pub mod app;
 pub mod audio;
