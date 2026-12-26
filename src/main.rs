@@ -8,7 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arisuviewer::NAME;
 use arisuviewer::app::{App, SMALLEST_WINDOW, WINDOW_SIZE};
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use eframe::{egui, wgpu};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+};
+use windows::core::PCWSTR;
 
 fn main() -> eframe::Result {
     let exe = std::env::current_exe().unwrap_or_default();
@@ -21,7 +29,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_app_id(NAME)
-            .with_icon(Arc::new(icon()))
+            // Empty, so that eframe leaves the logo from `show_logo` alone.
+            .with_icon(Arc::new(egui::IconData::default()))
             .with_inner_size(WINDOW_SIZE)
             .with_min_inner_size(SMALLEST_WINDOW),
         wgpu_options: WgpuConfiguration {
@@ -39,7 +48,10 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         NAME,
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc, app_exe, app_restart)?))),
+        Box::new(|cc| {
+            show_logo(cc);
+            Ok(Box::new(App::new(cc, app_exe, app_restart)?))
+        }),
     );
     // By now the card is free and the settings are saved, so the new version can take over.
     if restart.load(Ordering::Acquire) {
@@ -48,21 +60,27 @@ fn main() -> eframe::Result {
     result
 }
 
-/// A play triangle on a rounded square, drawn here to avoid shipping an image file.
-fn icon() -> egui::IconData {
-    const SIZE: i32 = 64;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let edge = |v: i32| (12 - v.min(SIZE - 1 - v)).max(0);
-            let inside = edge(x).pow(2) + edge(y).pow(2) <= 144;
-            let triangle = x >= 24 && (y - 32).abs() * 3 <= (46 - x) * 2;
-            rgba.extend(match (inside, triangle) {
-                (false, _) => [0, 0, 0, 0],
-                (true, false) => [32, 110, 220, 255],
-                (true, true) => [255, 255, 255, 255],
-            });
+/// Shows the logo in the title bar and the taskbar.
+///
+/// The icon file has a separate drawing for each size. eframe would shrink a single one, which
+/// blurs pixel art.
+fn show_logo(window: &impl HasWindowHandle) {
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+        return;
+    };
+    // The number build.rs gives the icon.
+    let logo = PCWSTR(std::ptr::without_provenance(1));
+    let sizes = [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)];
+    unsafe {
+        let Ok(exe) = GetModuleHandleW(None) else { return };
+        for (kind, width, height) in sizes {
+            let (width, height) = (GetSystemMetrics(width), GetSystemMetrics(height));
+            let icon = LoadImageW(Some(exe.into()), logo, IMAGE_ICON, width, height, LR_SHARED);
+            if let Ok(icon) = icon {
+                let window = HWND(handle.hwnd.get() as *mut _);
+                let (kind, icon) = (WPARAM(kind as usize), LPARAM(icon.0 as isize));
+                SendMessageW(window, WM_SETICON, Some(kind), Some(icon));
+            }
         }
     }
-    egui::IconData { rgba, width: SIZE as u32, height: SIZE as u32 }
 }

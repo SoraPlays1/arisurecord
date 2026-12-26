@@ -1,6 +1,6 @@
 [package]
 name = "arisuviewer"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.92"
 description = "A lightweight capture card viewer for Windows"
@@ -34,6 +34,7 @@ features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Threading",
@@ -54,3 +55,6 @@ opt-level = 1
 
 [dev-dependencies]
 pollster = "1.0.3"
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

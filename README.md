@@ -1,5 +1,7 @@
 # Arisuviewer
 
+<img src="assets/logo.png" alt="The Arisuviewer logo, a pixel art girl with long blond hair and a rabbit-ear bow" width="128">
+
 Shows your capture card's picture and sound on your PC, and nothing else. It is a lightweight alternative to opening OBS just to play a console on your monitor or show it to friends in Discord.
 
 - Starts in the best 60 fps mode your card offers, with low delay
