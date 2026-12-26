@@ -1,0 +1,451 @@
+//! Plays the card's sound through the Windows default output.
+//!
+//! The sound is played by this app itself, which is what lets Discord pick it up when the window
+//! is shared. The input and the output are opened, and reopened, independently: a headset that
+//! drops out must never silence the app for good.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+};
+use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Threading::{
+    AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent, WaitForMultipleObjects,
+};
+use windows::core::{HSTRING, PCWSTR, Result, w};
+
+use crate::devices::{self, Card, Sound, SoundChoice};
+use crate::sync_buffer::SyncBuffer;
+
+const RATE: u32 = 48_000;
+const RETRY_EVERY: Duration = Duration::from_millis(500);
+/// Asked of Windows in 100 ns units: 20 ms, about the least that shared devices allow.
+const DEVICE_BUFFER: i64 = 200_000;
+/// A Windows volume below this, out of 1, cannot be heard.
+const SILENT: f32 = 0.01;
+
+/// What the window needs to know about the sound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// The input being played.
+    pub input: Option<Sound>,
+    /// The name of the output, if one is working.
+    pub output: Option<String>,
+    /// The input is muted, or turned all the way down, in the Windows sound settings.
+    pub input_muted: bool,
+}
+
+/// Numbers for checking that sound is healthy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Health {
+    /// Loudest sample since last asked, from 0 to 1, before volume and mute.
+    pub peak: f32,
+    pub delay_ms: u32,
+    pub skips: u32,
+    pub dropouts: u32,
+}
+
+struct Wanted {
+    choice: SoundChoice,
+    card: Option<Card>,
+}
+
+struct Shared {
+    wanted: Mutex<Wanted>,
+    wanted_changed: AtomicBool,
+    status: Mutex<Status>,
+    volume: AtomicU32,
+    muted: AtomicBool,
+    unmute_input: AtomicBool,
+    quit: AtomicBool,
+    peak: AtomicU32,
+    delay_ms: AtomicU32,
+    skips: AtomicU32,
+    dropouts: AtomicU32,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+/// The running sound side of the app.
+pub struct Audio {
+    shared: Arc<Shared>,
+    nudge: Arc<Event>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Audio {
+    /// `wake` is called whenever the status changes.
+    pub fn start(
+        choice: SoundChoice,
+        volume: f32,
+        muted: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            wanted: Mutex::new(Wanted { choice, card: None }),
+            wanted_changed: AtomicBool::new(true),
+            status: Mutex::new(Status::default()),
+            volume: AtomicU32::new(volume.to_bits()),
+            muted: AtomicBool::new(muted),
+            unmute_input: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            peak: AtomicU32::new(0),
+            delay_ms: AtomicU32::new(0),
+            skips: AtomicU32::new(0),
+            dropouts: AtomicU32::new(0),
+            wake: Box::new(wake),
+        });
+        let nudge = Arc::new(Event::new()?);
+        let engine = Engine {
+            shared: shared.clone(),
+            nudge: nudge.clone(),
+            buffer: SyncBuffer::new(RATE),
+            scratch: Vec::new(),
+            gain: 0.0,
+        };
+        let thread = std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || engine.run())
+            .expect("Windows could not start a thread");
+        Ok(Self { shared, nudge, thread: Some(thread) })
+    }
+
+    /// Chooses the input. `card` is the card on screen, whose own sound is used for `Auto`.
+    pub fn play(&self, choice: SoundChoice, card: Option<Card>) {
+        *self.shared.wanted.lock().unwrap() = Wanted { choice, card };
+        self.shared.wanted_changed.store(true, Ordering::Release);
+        self.nudge.set();
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.shared.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Turns the input back on in the Windows sound settings.
+    pub fn unmute_input(&self) {
+        self.shared.unmute_input.store(true, Ordering::Release);
+        self.nudge.set();
+    }
+
+    pub fn status(&self) -> Status {
+        self.shared.status.lock().unwrap().clone()
+    }
+
+    pub fn health(&self) -> Health {
+        let get = |value: &AtomicU32| value.load(Ordering::Relaxed);
+        Health {
+            peak: f32::from_bits(self.shared.peak.swap(0, Ordering::Relaxed)),
+            delay_ms: get(&self.shared.delay_ms),
+            skips: get(&self.shared.skips),
+            dropouts: get(&self.shared.dropouts),
+        }
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Release);
+        self.nudge.set();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Engine {
+    shared: Arc<Shared>,
+    nudge: Arc<Event>,
+    buffer: SyncBuffer,
+    scratch: Vec<f32>,
+    /// Current loudness, which glides towards the wanted one to avoid clicks.
+    gain: f32,
+}
+
+impl Engine {
+    fn run(mut self) {
+        let devices: Result<IMMDeviceEnumerator> = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut task = 0;
+            let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        };
+        let Ok(devices) = devices else { return };
+
+        let mut input: Option<Input> = None;
+        let mut output: Option<Output> = None;
+        let mut check_at = Instant::now();
+        while !self.shared.quit.load(Ordering::Acquire) {
+            if self.shared.wanted_changed.swap(false, Ordering::AcqRel) {
+                input = None;
+                check_at = Instant::now();
+            }
+            if self.shared.unmute_input.swap(false, Ordering::AcqRel) {
+                if let Some(input) = &input {
+                    let _ = input.unmute();
+                }
+                check_at = Instant::now();
+            }
+            if Instant::now() >= check_at {
+                check_at = Instant::now() + RETRY_EVERY;
+                self.check_input(&devices, &mut input);
+                self.check_output(&devices, &mut output);
+                self.publish(&input, &output);
+            }
+
+            let mut events = vec![self.nudge.0];
+            events.extend(input.as_ref().map(|i| i.stream.ready.0));
+            events.extend(output.as_ref().map(|o| o.stream.ready.0));
+            unsafe { WaitForMultipleObjects(&events, false, 100) };
+
+            if input.as_ref().is_some_and(|i| self.receive(i).is_err()) {
+                input = None;
+            }
+            if output.as_ref().is_some_and(|o| self.send(o).is_err()) {
+                output = None;
+                // Try again at once: Windows has often picked another output already.
+                check_at = Instant::now();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn check_input(&self, devices: &IMMDeviceEnumerator, input: &mut Option<Input>) {
+        // Listing devices is slow enough to interrupt sound, so only do it when there is none.
+        if input.is_some() {
+            return;
+        }
+        let sounds = devices::list_sounds().unwrap_or_default();
+        let wanted = self.shared.wanted.lock().unwrap();
+        let sound = devices::find_sound(&wanted.choice, wanted.card.as_ref(), &sounds).cloned();
+        drop(wanted);
+        *input = sound.and_then(|sound| Input::open(devices, sound).ok());
+    }
+
+    fn check_output(&mut self, devices: &IMMDeviceEnumerator, output: &mut Option<Output>) {
+        let default = unsafe { devices.GetDefaultAudioEndpoint(eRender, eConsole) };
+        let Ok(device) = default else {
+            *output = None;
+            return;
+        };
+        let id = devices::endpoint_id(&device).ok();
+        if output.is_none() || output.as_ref().map(|o| &o.id) != id.as_ref() {
+            *output = id.and_then(|id| Output::open(&device, id).ok());
+            self.buffer.clear();
+        }
+    }
+
+    fn publish(&self, input: &Option<Input>, output: &Option<Output>) {
+        let changed = {
+            let mut status = self.shared.status.lock().unwrap();
+            let new = Status {
+                input: input.as_ref().map(|i| i.sound.clone()),
+                output: output.as_ref().map(|o| o.name.clone()),
+                input_muted: input.as_ref().is_some_and(Input::is_muted),
+            };
+            let changed = *status != new;
+            *status = new;
+            changed
+        };
+        if changed {
+            (self.shared.wake)();
+        }
+    }
+
+    /// Takes waiting sound from the card.
+    fn receive(&mut self, input: &Input) -> Result<()> {
+        let mut peak = f32::from_bits(self.shared.peak.load(Ordering::Relaxed));
+        unsafe {
+            while input.capture.GetNextPacketSize()? > 0 {
+                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                input.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let samples = frames as usize * 2;
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    self.scratch.clear();
+                    self.scratch.resize(samples, 0.0);
+                    self.buffer.push(&self.scratch);
+                } else {
+                    let sound = std::slice::from_raw_parts(data.cast::<f32>(), samples);
+                    peak = sound.iter().fold(peak, |peak, s| peak.max(s.abs()));
+                    self.buffer.push(sound);
+                }
+                input.capture.ReleaseBuffer(frames)?;
+            }
+        }
+        self.shared.peak.store(peak.to_bits(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Tops up the speakers.
+    fn send(&mut self, output: &Output) -> Result<()> {
+        unsafe {
+            let queued = output.stream.client.GetCurrentPadding()?;
+            let room = output.size.saturating_sub(queued);
+            if room > 0 {
+                let data = output.render.GetBuffer(room)?;
+                let sound = std::slice::from_raw_parts_mut(data.cast::<f32>(), room as usize * 2);
+                self.buffer.pop(sound);
+                self.apply_volume(sound);
+                output.render.ReleaseBuffer(room, 0)?;
+            }
+            let held = self.buffer.len() as u32 + queued + room;
+            self.shared.delay_ms.store(held * 1000 / RATE, Ordering::Relaxed);
+        }
+        self.shared.skips.store(self.buffer.skips, Ordering::Relaxed);
+        self.shared.dropouts.store(self.buffer.dropouts, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn apply_volume(&mut self, sound: &mut [f32]) {
+        let volume = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+        // Squared, because ears hear loudness roughly that way: 50% should sound like half.
+        let wanted = if self.shared.muted.load(Ordering::Relaxed) { 0.0 } else { volume * volume };
+        const STEP: f32 = 1.0 / (RATE as f32 * 0.01);
+        for frame in sound.as_chunks_mut::<2>().0 {
+            self.gain += (wanted - self.gain).clamp(-STEP, STEP);
+            *frame = frame.map(|s| s * self.gain);
+        }
+    }
+}
+
+/// An auto-reset Windows event.
+struct Event(HANDLE);
+// SAFETY: event handles may be used from any thread.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new() -> Result<Self> {
+        unsafe { Ok(Self(CreateEventW(None, false, false, PCWSTR::null())?)) }
+    }
+
+    fn set(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// An open sound device, input or output, converted by Windows to 48 kHz stereo.
+struct Stream {
+    client: IAudioClient,
+    ready: Event,
+}
+
+impl Stream {
+    unsafe fn open(device: &IMMDevice) -> Result<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+            nChannels: 2,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                DEVICE_BUFFER,
+                0,
+                &format,
+                None,
+            )?;
+            let ready = Event::new()?;
+            client.SetEventHandle(ready.0)?;
+            Ok(Self { client, ready })
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+struct Input {
+    sound: Sound,
+    stream: Stream,
+    capture: IAudioCaptureClient,
+    level: IAudioEndpointVolume,
+}
+
+impl Input {
+    fn open(devices: &IMMDeviceEnumerator, sound: Sound) -> Result<Self> {
+        unsafe {
+            let id = HSTRING::from(&sound.id);
+            let device = devices.GetDevice(&id)?;
+            let stream = Stream::open(&device)?;
+            let capture = stream.client.GetService()?;
+            let level = device.Activate(CLSCTX_ALL, None)?;
+            stream.client.Start()?;
+            Ok(Self { sound, stream, capture, level })
+        }
+    }
+
+    fn is_muted(&self) -> bool {
+        unsafe {
+            self.level.GetMute().is_ok_and(|muted| muted.as_bool())
+                || self.level.GetMasterVolumeLevelScalar().is_ok_and(|level| level < SILENT)
+        }
+    }
+
+    fn unmute(&self) -> Result<()> {
+        unsafe {
+            self.level.SetMute(false, std::ptr::null())?;
+            if self.level.GetMasterVolumeLevelScalar()? < SILENT {
+                self.level.SetMasterVolumeLevelScalar(1.0, std::ptr::null())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+struct Output {
+    id: String,
+    name: String,
+    stream: Stream,
+    render: IAudioRenderClient,
+    size: u32,
+}
+
+impl Output {
+    fn open(device: &IMMDevice, id: String) -> Result<Self> {
+        unsafe {
+            let name = devices::endpoint_name(device)?;
+            let stream = Stream::open(device)?;
+            let render: IAudioRenderClient = stream.client.GetService()?;
+            let size = stream.client.GetBufferSize()?;
+            stream.client.Start()?;
+            Ok(Self { id, name, stream, render, size })
+        }
+    }
+}

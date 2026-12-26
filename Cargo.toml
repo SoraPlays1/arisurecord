@@ -1,0 +1,45 @@
+[package]
+name = "cardview"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A lightweight capture card viewer for Windows"
+license = "MIT"
+default-run = "cardview"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "persistence"] }
+serde = { version = "1.0.230", features = ["derive"] }
+windows-core = "0.101.0"
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Unoptimised pixel and sound handling is too slow to judge smoothness by.
+[profile.dev]
+opt-level = 1
+
+[dev-dependencies]
+pollster = "1.0.3"
