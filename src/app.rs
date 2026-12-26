@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Audio};
 use crate::devices::{Card, SavedCard, SoundChoice};
+use crate::effects::{Amounts, Effects, LOOKS};
 use crate::gpu::Screen;
 use crate::modes::{Mode, menu_modes};
 use crate::update::{self, Failure, Updater};
@@ -19,6 +20,8 @@ use crate::video::{self, Phase, Problem, Video};
 
 /// How long the controls stay after the mouse stops.
 const CONTROLS_STAY: f32 = 2.5;
+/// Room for all the controls on one line, with a long card name.
+const CONTROLS_WIDTH: f32 = 960.0;
 /// How long a new version is announced before it only shows together with the controls.
 const OFFER_STAYS: Duration = Duration::from_secs(12);
 
@@ -33,11 +36,19 @@ struct Settings {
     sound: SoundChoice,
     volume: f32,
     muted: bool,
+    effects: Effects,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { card: None, mode: None, sound: SoundChoice::Auto, volume: 1.0, muted: false }
+        Self {
+            card: None,
+            mode: None,
+            sound: SoundChoice::Auto,
+            volume: 1.0,
+            muted: false,
+            effects: Effects::default(),
+        }
     }
 }
 
@@ -113,14 +124,16 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let full = is_fullscreen(ctx);
-        let (toggle, leave, mute) = ctx.input(|i| {
-            (i.key_pressed(Key::F11), i.key_pressed(Key::Escape), i.key_pressed(Key::M))
-        });
+        let [toggle, leave, mute, effects] =
+            ctx.input(|i| [Key::F11, Key::Escape, Key::M, Key::E].map(|key| i.key_pressed(key)));
         if toggle || (leave && full && !ctx.any_popup_open()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
         if mute {
             self.set_muted(!self.settings.muted);
+        }
+        if effects {
+            self.settings.effects.on = !self.settings.effects.on;
         }
     }
 
@@ -131,10 +144,16 @@ impl App {
 
     fn controls(&mut self, ui: &mut egui::Ui, status: &video::Status, sound: &audio::Status) {
         let mut menu_open = false;
-        ui.horizontal(|ui| {
+        let room = ui.ctx().viewport_rect().width() - 60.0;
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        // In a small window the controls continue on a second line.
+        let narrow = room < CONTROLS_WIDTH;
+        let size = vec2(room.min(CONTROLS_WIDTH), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, layout.with_main_wrap(narrow), |ui| {
             menu_open |= self.card_menu(ui, status);
             menu_open |= self.mode_menu(ui, status);
             menu_open |= self.sound_menu(ui, status, sound);
+            menu_open |= self.effects_menu(ui);
 
             let icon = if self.settings.muted { "🔇" } else { "🔊" };
             if ui.button(icon).on_hover_text("Mute (M)").clicked() {
@@ -235,6 +254,14 @@ impl App {
         })
     }
 
+    fn effects_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let button = ui.button("Effects").on_hover_text("On or off (E)");
+        egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| effects_panel(ui, &mut self.settings.effects))
+            .is_some()
+    }
+
     fn choose_mode(&mut self, mode: Option<Mode>) {
         if self.settings.mode != mode {
             self.settings.mode = mode;
@@ -268,7 +295,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let (Some(picture), Some(gpu)) = (self.video.take_picture(), frame.wgpu_render_state()) {
-            self.screen.show(gpu, &picture);
+            self.screen.show(gpu, &picture, &self.settings.effects);
             self.video.recycle(picture);
         }
         self.shortcuts(ctx);
@@ -419,6 +446,50 @@ fn menu(ui: &mut egui::Ui, id: &str, name: &str, rows: impl FnOnce(&mut egui::Ui
         .is_some()
 }
 
+/// The ready-made looks, and a slider for each effect.
+fn effects_panel(ui: &mut egui::Ui, effects: &mut Effects) {
+    ui.horizontal(|ui| {
+        if ui.selectable_label(!effects.on, "Off").clicked() {
+            effects.on = false;
+        }
+        for (name, amounts) in LOOKS {
+            let chosen = effects.on && effects.amounts == amounts;
+            if ui.selectable_label(chosen, name).clicked() {
+                *effects = Effects { on: true, amounts };
+            }
+        }
+    });
+    ui.separator();
+
+    let before = effects.amounts;
+    let amounts = &mut effects.amounts;
+    egui::Grid::new("amounts").show(ui, |ui| {
+        let mut row = |name, amount: &mut f32, lowest| {
+            ui.label(name);
+            let mut percent = (*amount * 100.0).round();
+            if ui.add(egui::Slider::new(&mut percent, lowest..=100.0).integer()).changed() {
+                *amount = percent / 100.0;
+            }
+            ui.end_row();
+        };
+        row("Sharpness", &mut amounts.sharpness, 0.0);
+        row("Glow", &mut amounts.glow, 0.0);
+        row("Brightness", &mut amounts.brightness, -100.0);
+        row("Contrast", &mut amounts.contrast, -100.0);
+        row("Color", &mut amounts.color, -100.0);
+        row("Warmth", &mut amounts.warmth, -100.0);
+        row("Dark corners", &mut amounts.vignette, 0.0);
+        row("TV lines", &mut amounts.scanlines, 0.0);
+    });
+    if ui.button("Set all to zero").clicked() {
+        effects.amounts = Amounts::default();
+    }
+    // Moving a slider is a clear sign that the effects should show.
+    if effects.amounts != before {
+        effects.on = true;
+    }
+}
+
 /// The largest centred area with the picture's shape.
 fn fit(picture: egui::Vec2, area: Rect) -> Rect {
     let scale = (area.width() / picture.x).min(area.height() / picture.y);
@@ -523,5 +594,67 @@ mod tests {
             fit(vec2(1920.0, 1080.0), wide),
             Rect::from_min_size(pos2(200.0, 0.0), vec2(1600.0, 900.0))
         );
+    }
+
+    /// Settings saved by version 0.3.0, which had no effects.
+    #[test]
+    fn older_settings_still_load() {
+        let old = "(card:None,mode:None,sound:Auto,volume:0.5,muted:true)";
+        let mut storage = Saved::default();
+        storage.0.insert(SETTINGS.into(), old.into());
+        let settings: Settings = eframe::get_value(&storage, SETTINGS).unwrap();
+        let expected = Settings { volume: 0.5, muted: true, ..Settings::default() };
+        assert_eq!(settings, expected);
+        assert!(!settings.effects.on);
+    }
+
+    /// Drags across every row of the effects panel, as a mouse would.
+    #[test]
+    fn every_slider_changes_its_own_effect() {
+        let values = |a: &Amounts| {
+            [
+                a.sharpness,
+                a.glow,
+                a.brightness,
+                a.contrast,
+                a.color,
+                a.warmth,
+                a.vignette,
+                a.scanlines,
+            ]
+        };
+        let mut changed = Vec::new();
+        for y in (0..300).step_by(6) {
+            let ctx = egui::Context::default();
+            let mut effects = Effects { on: false, amounts: Amounts::default() };
+            let mut frame = |events| {
+                let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0)));
+                let input = egui::RawInput { screen_rect, events, ..Default::default() };
+                // Nothing is drawn here, so what would go to the graphics card is dropped.
+                ctx.run_ui(input, |ui| effects_panel(ui, &mut effects)).textures_delta.clear();
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (from, to) = (pos2(110.0, y as f32), pos2(150.0, y as f32));
+            frame(vec![]);
+            frame(vec![egui::Event::PointerMoved(from)]);
+            frame(vec![button(from, true)]);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![button(to, false)]);
+
+            let moved: Vec<_> = (0..8).filter(|&i| values(&effects.amounts)[i] != 0.0).collect();
+            assert!(moved.len() <= 1, "one slider moved {moved:?}");
+            // The first row holds the looks, not sliders.
+            if let (Some(&slider), true) = (moved.first(), y > 30) {
+                assert!(effects.on, "moving a slider switches the effects on");
+                changed.push(slider);
+            }
+        }
+        changed.dedup();
+        assert_eq!(changed, [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

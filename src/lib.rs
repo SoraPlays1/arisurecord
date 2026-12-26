@@ -3,6 +3,7 @@
 pub mod app;
 pub mod audio;
 pub mod devices;
+pub mod effects;
 pub mod gpu;
 pub mod modes;
 pub mod sync_buffer;

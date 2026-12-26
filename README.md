@@ -6,6 +6,7 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Plays the card's own sound through your Windows default output
 - Comes back by itself when the card or your headphones reconnect
 - Keeps sound in step with the picture instead of letting it fall behind
+- Can sharpen the picture, change its colors, or make it look like an old TV
 - Updates itself with one click
 
 It does not record, broadcast to Twitch or YouTube, or add overlays.
@@ -42,13 +43,20 @@ The finished program is `target\release\arisuviewer.exe`. It is a single file th
 
 ## Use it
 
-Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then mute, volume and full screen.
+Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, mute, volume and full screen.
 
 | Key | Action |
 |---|---|
 | F11 or double-click | Full screen on or off |
 | Esc | Leave full screen |
 | M | Mute |
+| E | Effects on or off |
+
+### Change how the picture looks
+
+Click **Effects** and pick a look: **Crisp**, **Vivid**, **Cinematic**, **Dreamy** or **Retro TV**. Move the sliders to adjust it or to make your own. The app remembers your choice, and friends in Discord see it too.
+
+These effects work like ReShade's, but they are built in, so ReShade presets cannot be loaded. ReShade effects that need depth, such as added shadows, are not possible with a capture card, because it only sends the finished picture.
 
 ### Show it in Discord
 

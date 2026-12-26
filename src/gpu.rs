@@ -3,7 +3,17 @@
 use eframe::egui_wgpu::RenderState;
 use eframe::{egui, wgpu};
 
+use crate::effects::{Effects, Programs, Stage};
 use crate::video::{Layout, Picture};
+
+/// Goes in front of every shader that fills a whole texture.
+pub const VERTEX: &str = r"
+@vertex
+fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    // One triangle that covers the whole picture.
+    return vec4(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+";
 
 const SHADER: &str = r"
 struct Info {
@@ -18,12 +28,6 @@ struct Info {
 // NV12: colour at half size. Unused for YUY2.
 @group(0) @binding(2) var color_plane: texture_2d<f32>;
 @group(0) @binding(3) var smooth_sampler: sampler;
-
-@vertex
-fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    // One triangle that covers the whole picture.
-    return vec4(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
-}
 
 fn read_yuy2(at: vec2<u32>) -> vec3<f32> {
     let pair = textureLoad(main_plane, vec2(at.x / 2u, at.y), 0);
@@ -67,7 +71,10 @@ pub struct Screen {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     info: wgpu::Buffer,
+    effects: Programs,
     planes: Option<Planes>,
+    /// Whether the latest picture has effects on it.
+    with_effects: bool,
 }
 
 struct Planes {
@@ -77,38 +84,20 @@ struct Planes {
     main: wgpu::Texture,
     color: wgpu::Texture,
     bindings: wgpu::BindGroup,
-    output: wgpu::Texture,
-    output_view: wgpu::TextureView,
-    id: egui::TextureId,
+    plain: wgpu::Texture,
+    plain_view: wgpu::TextureView,
+    plain_id: egui::TextureId,
+    stage: Stage,
+    stage_id: egui::TextureId,
 }
 
 impl Screen {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("picture"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl([VERTEX, SHADER].concat().into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("picture"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = pipeline(device, &shader, "fragment");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -120,22 +109,25 @@ impl Screen {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { pipeline, sampler, info, planes: None }
+        let effects = Programs::new(device);
+        Self { pipeline, sampler, info, effects, planes: None, with_effects: false }
     }
 
     /// The picture to draw and its size, once there has been one.
     pub fn image(&self) -> Option<(egui::TextureId, egui::Vec2)> {
         let planes = self.planes.as_ref()?;
-        Some((planes.id, egui::vec2(planes.width as f32, planes.height as f32)))
+        let id = if self.with_effects { planes.stage_id } else { planes.plain_id };
+        Some((id, egui::vec2(planes.width as f32, planes.height as f32)))
     }
 
-    /// The converted picture, for checking its colours.
+    /// The picture that is shown, for checking its colours.
     pub fn output(&self) -> Option<&wgpu::Texture> {
-        self.planes.as_ref().map(|planes| &planes.output)
+        let planes = self.planes.as_ref()?;
+        Some(if self.with_effects { &planes.stage.output } else { &planes.plain })
     }
 
-    /// Uploads and converts a new picture.
-    pub fn show(&mut self, gpu: &RenderState, picture: &Picture) {
+    /// Uploads and converts a new picture, and puts the effects on it.
+    pub fn show(&mut self, gpu: &RenderState, picture: &Picture, effects: &Effects) {
         let (width, height, layout) = (picture.width, picture.height, picture.layout);
         let fits = self
             .planes
@@ -164,57 +156,32 @@ impl Screen {
         gpu.queue.write_buffer(&self.info, 0, &info);
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("picture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &planes.output_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &planes.bindings, &[]);
-            pass.draw(0..3, 0..1);
+        draw(&mut encoder, &self.pipeline, &planes.bindings, &planes.plain_view);
+        self.with_effects = effects.show();
+        if self.with_effects {
+            self.effects.run(&gpu.queue, &mut encoder, &planes.stage, effects.amounts);
         }
         gpu.queue.submit([encoder.finish()]);
     }
 
     fn replace_planes(&mut self, gpu: &RenderState, width: u32, height: u32, layout: Layout) {
         use wgpu::{TextureFormat as Format, TextureUsages as Usage};
-        let texture = |width: u32, height: u32, format, usage| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("picture"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
+        let texture =
+            |width, height, format, usage| texture(&gpu.device, width, height, format, usage);
         let input = Usage::TEXTURE_BINDING | Usage::COPY_DST;
         let main = match layout {
             Layout::Yuy2 => texture(width / 2, height, Format::Rgba8Unorm, input),
             Layout::Nv12 => texture(width, height, Format::R8Unorm, input),
         };
         let color = texture(width / 2, height / 2, Format::Rg8Unorm, input);
-        let output = texture(
+        let plain = texture(
             width,
             height,
             Format::Rgba8Unorm,
             Usage::TEXTURE_BINDING | Usage::RENDER_ATTACHMENT | Usage::COPY_SRC,
         );
-        let output_view = output.create_view(&Default::default());
+        let plain_view = plain.create_view(&Default::default());
+        let stage = self.effects.stage(&gpu.device, &self.sampler, &plain);
         let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("picture"),
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -241,13 +208,102 @@ impl Screen {
 
         let mut renderer = gpu.renderer.write();
         if let Some(old) = self.planes.take() {
-            renderer.free_texture(&old.id);
+            renderer.free_texture(&old.plain_id);
+            renderer.free_texture(&old.stage_id);
         }
-        let id =
-            renderer.register_native_texture(&gpu.device, &output_view, wgpu::FilterMode::Linear);
-        self.planes =
-            Some(Planes { width, height, layout, main, color, bindings, output, output_view, id });
+        let mut register =
+            |view| renderer.register_native_texture(&gpu.device, view, wgpu::FilterMode::Linear);
+        let (plain_id, stage_id) = (register(&plain_view), register(&stage.output_view));
+        self.planes = Some(Planes {
+            width,
+            height,
+            layout,
+            main,
+            color,
+            bindings,
+            plain,
+            plain_view,
+            plain_id,
+            stage,
+            stage_id,
+        });
     }
+}
+
+/// A program that fills a whole texture by running `fragment` for each of its pixels.
+pub fn pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fragment),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub fn texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("picture"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+/// Fills `target` with what `program` makes of `bindings`.
+pub fn draw(
+    encoder: &mut wgpu::CommandEncoder,
+    program: &wgpu::RenderPipeline,
+    bindings: &wgpu::BindGroup,
+    target: &wgpu::TextureView,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("picture"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(program);
+    pass.set_bind_group(0, bindings, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32) {
@@ -271,6 +327,7 @@ mod tests {
     use eframe::egui_wgpu::{Renderer, RendererOptions};
 
     use super::*;
+    use crate::effects::{Amounts, LOOKS};
     use crate::video::Color;
 
     fn gpu() -> RenderState {
@@ -296,8 +353,18 @@ mod tests {
 
     /// Shows a picture and reads back the pixel at `x`, `y`.
     fn pixel(gpu: &RenderState, picture: &Picture, x: u32, y: u32) -> [u8; 3] {
+        pixel_with(gpu, picture, &Effects::default(), x, y)
+    }
+
+    fn pixel_with(
+        gpu: &RenderState,
+        picture: &Picture,
+        effects: &Effects,
+        x: u32,
+        y: u32,
+    ) -> [u8; 3] {
         let mut screen = Screen::new(&gpu.device);
-        screen.show(gpu, picture);
+        screen.show(gpu, picture, effects);
         let output = screen.output().unwrap();
         let row = (picture.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -359,5 +426,104 @@ mod tests {
         close(pixel(&gpu, &picture, 0, 0), [0, 0, 0]);
         close(pixel(&gpu, &picture, 1, 1), [0, 0, 0]);
         close(pixel(&gpu, &picture, 3, 1), [255, 255, 255]);
+    }
+
+    /// A grey picture, 64 by 64, with `spot` as the brightness of the 16 by 16 pixels in the middle.
+    fn grey(background: u8, spot: u8) -> Picture {
+        let mut data = Vec::new();
+        for y in 0..64 {
+            for x in 0..64 {
+                let inside = (24..40).contains(&x) && (24..40).contains(&y);
+                data.extend([if inside { spot } else { background }, 128]);
+            }
+        }
+        let color = Color { bt709: true, full_range: true };
+        let arrived = Instant::now();
+        Picture { width: 64, height: 64, layout: Layout::Yuy2, color, data, arrived }
+    }
+
+    fn on(amounts: Amounts) -> Effects {
+        Effects { on: true, amounts }
+    }
+
+    #[test]
+    fn each_effect_does_what_it_says() {
+        let gpu = gpu();
+        let none = Amounts::default();
+        let at = |picture: &Picture, amounts, x, y| pixel_with(&gpu, picture, &on(amounts), x, y);
+        let (dark, light) = (grey(64, 64), grey(190, 190));
+
+        // One pixel inside the edge of a brighter square, then far away from it.
+        let edge = grey(100, 150);
+        let sharp = Amounts { sharpness: 1.0, ..none };
+        assert!(at(&edge, sharp, 24, 32)[0] > 155);
+        assert!(at(&edge, sharp, 23, 32)[0] < 95);
+        close(at(&edge, sharp, 4, 4), [100, 100, 100]);
+
+        // Light spills out of a white square, but there is none in a dull picture.
+        let glow = Amounts { glow: 1.0, ..none };
+        assert!(at(&grey(20, 255), glow, 20, 32)[0] > 35);
+        close(at(&dark, glow, 20, 32), [64, 64, 64]);
+
+        assert!(at(&dark, Amounts { brightness: 0.5, ..none }, 9, 9)[0] > 80);
+        assert!(at(&dark, Amounts { brightness: -0.5, ..none }, 9, 9)[0] < 50);
+        close(at(&grey(0, 255), Amounts { brightness: 1.0, ..none }, 9, 9), [0, 0, 0]);
+        close(at(&grey(0, 255), Amounts { brightness: -1.0, ..none }, 32, 32), [255, 255, 255]);
+
+        let contrast = Amounts { contrast: 1.0, ..none };
+        assert!(at(&dark, contrast, 9, 9)[0] < 50 && at(&light, contrast, 9, 9)[0] > 205);
+        let flat = Amounts { contrast: -1.0, ..none };
+        assert!(at(&dark, flat, 9, 9)[0] > 78 && at(&light, flat, 9, 9)[0] < 178);
+
+        let [red, green, blue] = at(&light, Amounts { warmth: 1.0, ..none }, 9, 9);
+        assert!(red > green && green > blue);
+
+        let vignette = Amounts { vignette: 1.0, ..none };
+        close(at(&light, vignette, 32, 32), [190, 190, 190]);
+        assert!(at(&light, vignette, 0, 0)[0] < 60);
+    }
+
+    #[test]
+    fn color_slider_goes_from_grey_to_strong() {
+        let gpu = gpu();
+        let hd = Color { bt709: true, full_range: false };
+        let red = picture(Layout::Yuy2, hd, [100, 118, 100, 160].repeat(4));
+        let spread = |color| {
+            let effects = on(Amounts { color, ..Amounts::default() });
+            let [red, _, blue] = pixel_with(&gpu, &red, &effects, 1, 1);
+            red.abs_diff(blue)
+        };
+        assert!(spread(-1.0) <= 1);
+        assert!(spread(1.0) > spread(0.0) + 20);
+    }
+
+    #[test]
+    fn scanlines_darken_every_other_row() {
+        let gpu = gpu();
+        let color = Color { bt709: true, full_range: true };
+        let data = [150, 128].repeat(4 * 960);
+        let arrived = Instant::now();
+        let tall = Picture { width: 4, height: 960, layout: Layout::Yuy2, color, data, arrived };
+        let lines = on(Amounts { scanlines: 1.0, ..Amounts::default() });
+        // At this height a line is four pixels: the first is bright and the third is dark.
+        let (bright, dark) =
+            (pixel_with(&gpu, &tall, &lines, 1, 480), pixel_with(&gpu, &tall, &lines, 1, 482));
+        assert!(bright[0] > dark[0] + 40, "{bright:?} {dark:?}");
+    }
+
+    #[test]
+    fn effects_leave_the_picture_alone_when_off_or_at_zero() {
+        let gpu = gpu();
+        let picture = grey(60, 200);
+        for (name, amounts) in LOOKS {
+            let off = Effects { on: false, amounts };
+            close(pixel_with(&gpu, &picture, &off, 23, 32), [60, 60, 60]);
+            assert_ne!(pixel_with(&gpu, &picture, &on(amounts), 23, 32), [60, 60, 60], "{name}");
+        }
+        close(pixel_with(&gpu, &picture, &on(Amounts::default()), 23, 32), [60, 60, 60]);
+        // Almost nothing, but enough to run the whole effect shader.
+        let hardly = Amounts { sharpness: 0.0001, ..Amounts::default() };
+        close(pixel_with(&gpu, &picture, &on(hardly), 23, 32), [60, 60, 60]);
+        close(pixel_with(&gpu, &picture, &on(hardly), 32, 32), [200, 200, 200]);
     }
 }

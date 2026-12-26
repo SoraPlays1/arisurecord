@@ -16,6 +16,14 @@ _Avoid_: Stream, source, input
 The window that shows the Feed on the user's own screen.
 _Avoid_: Preview, projector, player
 
+**Effect**:
+One change to how the Feed's picture looks, such as sharpness or glow, with a strength the user sets. It never changes the sound.
+_Avoid_: Filter, shader, reshade
+
+**Look**:
+A named set of Effect strengths that the user can pick in one click.
+_Avoid_: Preset, theme, profile
+
 **Share**:
 Showing the Viewer to other people in a Discord call. It is not recording and not a public broadcast.
 _Avoid_: Stream, broadcast, go live
