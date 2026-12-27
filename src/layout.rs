@@ -1,5 +1,6 @@
 //! Where the game and the camera go, and the pictures people make to frame them.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
@@ -63,12 +64,26 @@ pub enum Opening {
     Unused,
 }
 
+/// Where someone dragged the camera to: one point of its picture, and where that point belongs.
+///
+/// The point is on the side of the model that is nearest to an edge. So a model that stands on the
+/// bottom edge still stands there after its size changes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dragged {
+    /// From (0, 0) to (1, 1) on the camera's picture.
+    pub point: Pos2,
+    /// The same on the stage, and further out when part of the camera is outside.
+    pub at: Pos2,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub camera: Option<CameraChoice>,
     pub opening: Opening,
     pub place: Place,
+    /// Set when the camera was dragged somewhere, which counts before its opening and its place.
+    pub dragged: Option<Dragged>,
     /// The camera's width as a share of the whole width.
     pub size: f32,
     /// Shrinks the game so the camera does not cover it.
@@ -78,8 +93,24 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The smallest and largest `size`.
+    pub const SIZES: RangeInclusive<f32> = 0.1..=1.0;
+
+    pub fn use_place(&mut self, place: Place) {
+        self.place = place;
+        self.use_opening(Opening::Unused);
+    }
+
+    pub fn use_opening(&mut self, opening: Opening) {
+        self.opening = opening;
+        self.dragged = None;
+    }
+
     /// The opening the camera is in, counted without the game's.
     pub fn camera_opening(&self, picture: Option<&Picture>) -> Option<usize> {
+        if self.dragged.is_some() {
+            return None;
+        }
         match self.opening {
             Opening::Automatic => picture?.camera_opening(),
             Opening::Number(i) => (i + 1 < picture?.openings.len()).then_some(i),
@@ -94,6 +125,7 @@ impl Default for Layout {
             camera: None,
             opening: Opening::default(),
             place: Place::default(),
+            dragged: None,
             size: 0.25,
             make_room: false,
             picture: None,
@@ -116,10 +148,20 @@ pub struct Spot {
     pub clip: Rect,
 }
 
+impl Spot {
+    /// The box around what can be seen of a picture that is only filled in `visible`.
+    pub fn seen(&self, visible: Rect) -> Rect {
+        part(self.rect, visible).intersect(self.clip)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scene {
     /// Where the layout picture goes.
     pub canvas: Rect,
+    /// What the camera's size and position are measured on. Over a layout with openings that is the
+    /// whole picture, and otherwise the game.
+    pub stage: Rect,
     pub game: Spot,
     pub camera: Option<Spot>,
     /// Whether the camera shows through the layout picture instead of lying on top of it.
@@ -135,35 +177,44 @@ pub fn arrange(
     picture: Option<&Picture>,
 ) -> Scene {
     let canvas = picture.map_or(window, |picture| fit(picture.size, window));
-    let on_canvas = |part: Rect| {
-        let at = |p: Pos2| canvas.min + p.to_vec2() * canvas.size();
-        Rect::from_min_max(at(part.min), at(part.max))
-    };
     let openings = picture.map_or(&[][..], |picture| &picture.openings);
     let area = match (openings.first(), picture) {
-        (Some(&opening), _) => on_canvas(opening),
+        (Some(&opening), _) => part(canvas, opening),
         // A picture without openings is a background, so some of it should stay in sight.
         (None, Some(_)) => canvas.shrink2(canvas.size() * 0.04),
         (None, None) => canvas,
     };
-    let mut scene = Scene { canvas, game: settle(game, area), camera: None, camera_behind: false };
+    let settled = settle(game, area);
+    let stage = if openings.is_empty() { settled.rect } else { canvas };
+    let mut scene = Scene { canvas, stage, game: settled, camera: None, camera_behind: false };
     let Some(camera) = camera else { return scene };
 
     if let Some(i) = layout.camera_opening(picture) {
-        let clip = on_canvas(openings[i + 1]);
+        let clip = part(canvas, openings[i + 1]);
         scene.camera = Some(Spot { rect: fill_opening(camera, clip), clip });
         scene.camera_behind = true;
         return scene;
     }
 
-    // Over a layout the camera belongs to the whole picture, and otherwise to the game.
-    let whole = if openings.is_empty() { scene.game.rect } else { canvas };
-    let room = layout.make_room && openings.is_empty() && layout.place != Place::Middle;
-    let base = if room { area } else { whole };
+    let room = layout.make_room
+        && openings.is_empty()
+        && layout.dragged.is_none()
+        && layout.place != Place::Middle;
+    let base = if room { area } else { stage };
     let shape = camera.size * (base.width() * layout.size / camera.size.x);
     // Never taller than the space it stands in.
     let shape = shape * (base.height() / (shape.y * camera.visible.height())).min(1.0);
     let seen = shape * camera.visible.size();
+
+    if let Some(Dragged { point, at }) = layout.dragged {
+        let corner = stage.min + stage.size() * at.to_vec2() - shape * point.to_vec2();
+        let rect = Rect::from_min_size(corner, shape);
+        // In a window of another shape it could be out of sight, and then nobody could grab it.
+        let middle = part(rect, camera.visible).center();
+        let rect = rect.translate(canvas.clamp(middle) - middle);
+        scene.camera = Some(Spot { rect, clip: canvas });
+        return scene;
+    }
 
     let place = layout.place.position();
     let mut within = base;
@@ -187,6 +238,53 @@ pub fn arrange(
     let rect = Rect::from_min_size(corner - shape * camera.visible.min.to_vec2(), shape);
     scene.camera = Some(Spot { rect, clip: canvas });
     scene
+}
+
+impl Scene {
+    /// Moves the camera so that `grabbed`, a point of its picture, comes to the mouse. `visible` is
+    /// the part of its picture that is not see-through.
+    pub fn drag(&self, layout: &mut Layout, visible: Rect, grabbed: Pos2, mouse: Pos2) {
+        /// Closer than this to an edge of the stage, the camera sticks to it.
+        const STICKS: f32 = 12.0;
+        let Some(Spot { rect, .. }) = self.camera else { return };
+        let stage = self.stage;
+        if layout.dragged.is_none() {
+            // An opening has its own size, and the camera should not jump when it leaves.
+            let size = rect.width() / stage.width();
+            layout.size = size.clamp(*Layout::SIZES.start(), *Layout::SIZES.end());
+        }
+        let size = rect.size() * (layout.size * stage.width() / rect.width()).min(1.0);
+        let rect = Rect::from_min_size(mouse - size * grabbed.to_vec2(), size);
+        let seen = part(rect, visible);
+        let stick = |low: f32, high: f32| {
+            let near = if high.abs() < low.abs() { high } else { low };
+            if near.abs() < STICKS { near } else { 0.0 }
+        };
+        let to_edge = vec2(
+            stick(stage.min.x - seen.min.x, stage.max.x - seen.max.x),
+            stick(stage.min.y - seen.min.y, stage.max.y - seen.max.y),
+        );
+        let (rect, seen) = (rect.translate(to_edge), seen.translate(to_edge));
+
+        // 0 at the left or top edge, 1 at the right or bottom edge.
+        let nearness = |before: f32, after: f32, full: f32| {
+            if before + after > 1.0 { (before / (before + after)).clamp(0.0, 1.0) } else { full }
+        };
+        let side = vec2(
+            nearness(seen.min.x - stage.min.x, stage.max.x - seen.max.x, 0.5),
+            // A model as tall as the stage stands on the floor.
+            nearness(seen.min.y - stage.min.y, stage.max.y - seen.max.y, 1.0),
+        );
+        let point = visible.min + visible.size() * side;
+        let at = (rect.min + rect.size() * point.to_vec2() - stage.min) / stage.size();
+        layout.dragged = Some(Dragged { point, at: at.to_pos2() });
+    }
+}
+
+/// The part of `whole` that `share` describes, where (0, 0) to (1, 1) is all of it.
+fn part(whole: Rect, share: Rect) -> Rect {
+    let at = |p: Pos2| whole.min + p.to_vec2() * whole.size();
+    Rect::from_min_max(at(share.min), at(share.max))
 }
 
 /// A webcam fills its window. A model stands in it, as large as fits.
@@ -422,13 +520,97 @@ mod tests {
 
     #[test]
     fn a_model_stands_in_the_corner_without_its_empty_surroundings() {
-        // A model in the middle third of its picture, cut off at the bottom.
-        let visible = Rect::from_min_max(pos2(0.4, 0.2), pos2(0.6, 1.0));
-        let model = Shape { size: vec2(1920.0, 1080.0), visible };
         let layout = Layout { size: 0.5, ..Layout::default() };
-        let rect = arrange(WINDOW, GAME, Some(model), &layout, None).camera.unwrap().rect;
+        let rect = place_of(&layout, MODEL, None);
         // Its picture is 800 by 450, and the model's own right edge touches the window's.
         near(rect, [1120.0, 450.0, 1920.0, 900.0]);
+    }
+
+    /// A model that stands in the middle fifth of its picture, cut off at the bottom.
+    const MODEL: Shape = Shape {
+        size: vec2(1920.0, 1080.0),
+        visible: Rect::from_min_max(pos2(0.4, 0.2), pos2(0.6, 1.0)),
+    };
+
+    /// Drags the middle of the camera's picture to `mouse` and returns where the picture is then.
+    fn drag(layout: &mut Layout, camera: Shape, picture: Option<&Picture>, mouse: Pos2) -> Rect {
+        let scene = arrange(WINDOW, GAME, Some(camera), layout, picture);
+        scene.drag(layout, camera.visible, pos2(0.5, 0.5), mouse);
+        place_of(layout, camera, picture)
+    }
+
+    fn place_of(layout: &Layout, camera: Shape, picture: Option<&Picture>) -> Rect {
+        arrange(WINDOW, GAME, Some(camera), layout, picture).camera.unwrap().rect
+    }
+
+    #[test]
+    fn a_dragged_camera_stays_where_it_is_put() {
+        let mut layout = Layout { size: 0.5, make_room: true, ..Layout::default() };
+        for mouse in [pos2(700.0, 400.0), pos2(300.5, 512.25), pos2(1207.0, 333.0)] {
+            let rect = drag(&mut layout, MODEL, None, mouse);
+            near(rect, [mouse.x - 400.0, mouse.y - 225.0, mouse.x + 400.0, mouse.y + 225.0]);
+        }
+        let scene = arrange(WINDOW, GAME, Some(MODEL), &layout, None);
+        near(scene.game.rect, [0.0, 0.0, 1600.0, 900.0]);
+        // A raised arm makes the model wider, but does not push it aside.
+        let mut waving = MODEL;
+        waving.visible.max.x = 0.8;
+        near(place_of(&layout, waving, None), [807.0, 108.0, 1607.0, 558.0]);
+        // In a smaller window everything shrinks together.
+        let half = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+        let scene = arrange(half, GAME, Some(MODEL), &layout, None);
+        near(scene.camera.unwrap().rect, [403.5, 54.0, 803.5, 279.0]);
+        // One of the nine places brings it back.
+        layout.use_place(Place::BottomRight);
+        layout.make_room = false;
+        near(place_of(&layout, MODEL, None), [1120.0, 450.0, 1920.0, 900.0]);
+    }
+
+    #[test]
+    fn a_dragged_camera_sticks_to_the_edges() {
+        let mut layout = Layout { size: 0.5, ..Layout::default() };
+        // The model is 160 wide and its feet are at the bottom of its picture.
+        let rect = drag(&mut layout, MODEL, None, pos2(85.0, 667.0));
+        near(rect, [-320.0, 450.0, 480.0, 900.0]);
+        // It stays in its corner when it grows, up to the full height of the game.
+        layout.size = 0.75;
+        near(place_of(&layout, MODEL, None), [-480.0, 225.0, 720.0, 900.0]);
+        layout.size = 1.0;
+        near(place_of(&layout, MODEL, None), [-640.0, 0.0, 960.0, 900.0]);
+        // Pulled further, it leaves the edge and can hang out of the window.
+        layout.size = 0.5;
+        near(drag(&mut layout, MODEL, None, pos2(400.0, 750.0)), [0.0, 525.0, 800.0, 975.0]);
+        // The largest part of it always stays in reach.
+        for far in [pos2(-5000.0, 9000.0), pos2(9000.0, -5000.0)] {
+            drag(&mut layout, MODEL, None, far);
+            let scene = arrange(WINDOW, GAME, Some(MODEL), &layout, None);
+            let seen = scene.camera.unwrap().seen(MODEL.visible);
+            assert!(seen.width() > 75.0 && seen.height() > 175.0, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_as_tall_as_the_game_stays_on_the_floor() {
+        let visible = Rect::from_min_max(pos2(0.4, 0.0), pos2(0.6, 1.0));
+        let model = Shape { visible, ..MODEL };
+        let mut layout = Layout { size: 1.0, ..Layout::default() };
+        near(drag(&mut layout, model, None, pos2(500.0, 450.0)), [-300.0, 0.0, 1300.0, 900.0]);
+        layout.size = 0.5;
+        assert_eq!(place_of(&layout, model, None).max.y.round(), 900.0);
+    }
+
+    #[test]
+    fn the_mouse_can_pull_the_camera_out_of_its_opening() {
+        let picture = frame(&[[40, 4, 156, 69], [4, 60, 34, 86]]);
+        let mut layout = Layout::default();
+        let before = place_of(&layout, WEBCAM, Some(&picture));
+        let after = drag(&mut layout, WEBCAM, Some(&picture), pos2(800.0, 450.0));
+        assert!((after.size() - before.size()).length() < 1.0, "it keeps its size");
+        assert!((after.center() - pos2(800.0, 450.0)).length() < 1.0);
+        let scene = arrange(WINDOW, GAME, Some(WEBCAM), &layout, Some(&picture));
+        assert!(!scene.camera_behind);
+        layout.use_opening(Opening::Automatic);
+        assert_eq!(place_of(&layout, WEBCAM, Some(&picture)), before);
     }
 
     #[test]
@@ -499,10 +681,7 @@ mod tests {
         assert!(scene.camera_behind);
 
         // A model stands on the bottom edge of its window, as tall as it.
-        let visible = Rect::from_min_max(pos2(0.4, 0.2), pos2(0.6, 1.0));
-        let model = Shape { size: vec2(1920.0, 1080.0), visible };
-        let scene = arrange(WINDOW, GAME, Some(model), &layout, Some(&picture));
-        let rect = scene.camera.unwrap().rect;
+        let rect = place_of(&layout, MODEL, Some(&picture));
         let top = rect.min.y + rect.height() * 0.2;
         assert!((top - 580.0).abs() < 1.0 && (rect.max.y - 880.0).abs() < 1.0, "{rect:?}");
         assert!((rect.center().x - 190.0).abs() < 1.0, "{rect:?}");

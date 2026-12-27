@@ -41,7 +41,7 @@ A see-through window in a Layout. The largest one is for the Feed, and the Camer
 _Avoid_: Hole, slot, cutout
 
 **Place**:
-One of nine spots where the user can put the Camera when it is not in an Opening: the corners, the edges and the middle.
+One of nine spots where the user can put the Camera with one click: the corners, the edges and the middle. The user can also drag the Camera to any other spot, which is then not a Place.
 _Avoid_: Position, anchor
 
 **Share**:

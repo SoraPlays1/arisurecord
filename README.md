@@ -64,18 +64,18 @@ These effects work like ReShade's, but they are built in, so ReShade presets can
 ### Add your webcam or VTube Studio model
 
 1. Click **Layout** and choose your webcam or **VTube Studio (Spout2)**.
-2. Click a spot in the small grid: a corner, an edge or the middle.
+2. Drag the camera to where you want it. It sticks to the edges when it comes close. To jump to a corner, an edge or the middle, click a spot in the small grid instead.
 3. Move the **Size** slider. Tick **Keep the camera off the game** if the game should shrink to make room.
 
 The app remembers your camera and turns it on again the next time you open it. Choose **None** to turn it off.
 
-For VTube Studio, turn on **Spout2** in its settings. To see only your model, choose its **Color Picker** background, set the color to black and turn on **Transparent in capture**. Other programs that share a picture through Spout2 appear in the same list while they are running.
+For VTube Studio, turn on **Spout2** in its settings. To see only your model, choose its **Color Picker** background and turn on **Transparent in capture**. Any color works. Other programs that share a picture through Spout2 appear in the same list while they are running.
 
 ### Use your own stream layout
 
 Click **Layout**, then **Add a layout…**, and choose a picture. A PNG of 1920 × 1080 works best, and JPG and WebP work too.
 
-- **With see-through windows:** the game fits itself into the largest one. Your camera goes into the one that is shaped most like a camera, and you can move it to another window or a corner.
+- **With see-through windows:** the game fits itself into the largest one. Your camera goes into the one that is shaped most like a camera, and you can move it to another window or drag it anywhere.
 - **Without see-through windows:** the picture becomes the background, with the game on top.
 
 You can add as many layouts as you like and switch between them. **Open folder** shows them in Explorer, where you can rename, remove or share them. Moving pictures such as GIFs and videos are not supported.

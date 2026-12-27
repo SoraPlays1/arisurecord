@@ -181,7 +181,8 @@ fn receive(sender: &str, shared: &Shared) {
     let mut link: Option<Link> = None;
     let mut check_at = Instant::now();
     while !shared.quit.load(Ordering::Acquire) {
-        if Instant::now() >= check_at {
+        let started = Instant::now();
+        if started >= check_at {
             check_at = Instant::now() + CHECK_EVERY;
             let details = Details::of(sender);
             if link.as_ref().map(|link| link.details) != details {
@@ -213,7 +214,8 @@ fn receive(sender: &str, shared: &Shared) {
         }
         thread::sleep(match &link {
             Some(link) if link.counter.is_some() => LOOK_EVERY,
-            Some(_) => COPY_EVERY,
+            // Copying takes time too, but a slow PC should still get a rest.
+            Some(_) => COPY_EVERY.saturating_sub(started.elapsed()).max(LOOK_EVERY),
             None => Duration::from_millis(50),
         });
     }
@@ -361,6 +363,8 @@ impl Link {
         }
         if self.solid {
             frame.data.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+        } else {
+            remove_background(&mut frame.data);
         }
         Ok(true)
     }
@@ -399,6 +403,42 @@ impl Link {
             }
         }
     }
+}
+
+/// Takes out the colour that a sender leaves behind its model.
+///
+/// VTube Studio marks its background as see-through, but still sends the background's colour, and
+/// mixes it into the model's soft edges. Drawn as it is, that colour would shine over the game. Each
+/// pixel holds as much of it as the pixel is see-through, so exactly that share comes off.
+fn remove_background(pixels: &mut [u8]) {
+    let Some(background) = background(pixels) else { return };
+    // Worked out once for every alpha, because there are millions of pixels. The background's own
+    // alpha is 0, so nothing comes off the alpha of a pixel.
+    let shares: [[u8; 4]; 256] = std::array::from_fn(|alpha| {
+        background.map(|byte| ((usize::from(byte) * (255 - alpha) + 127) / 255) as u8)
+    });
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let share = shares[usize::from(pixel[3])];
+        *pixel = std::array::from_fn(|i| pixel[i].saturating_sub(share[i]));
+    }
+}
+
+/// What most of the see-through pixels look like, unless that is black or they differ too much.
+fn background(pixels: &[u8]) -> Option<[u8; 4]> {
+    /// A small share of the pixels is enough. An odd step does not follow a single column.
+    const STEP: usize = 61;
+    let see_through = || pixels.as_chunks::<4>().0.iter().step_by(STEP).filter(|p| p[3] == 0);
+    // The only colour that can outnumber all others together is the one left over when every pixel
+    // is crossed out against a pixel of another colour.
+    let (mut left, mut lead) = ([0; 4], 0);
+    for &pixel in see_through() {
+        if lead == 0 {
+            left = pixel;
+        }
+        if pixel == left { lead += 1 } else { lead -= 1 }
+    }
+    let same = see_through().filter(|&&pixel| pixel == left).count();
+    (left != [0; 4] && same * 2 > see_through().count()).then_some(left)
 }
 
 #[cfg(test)]
@@ -543,6 +583,9 @@ mod tests {
         assert_eq!(receiver.phase(), Phase::Live);
         sender.send([9, 8, 7, 255]);
         picture([9, 8, 7, 255], 64);
+        // A see-through background, with the purple that it still carries.
+        sender.send([211, 139, 186, 0]);
+        picture([0, 0, 0, 0], 64);
 
         drop(sender);
         wait_for("the sender leaving", || (receiver.phase() == Phase::Waiting).then_some(()));
@@ -551,6 +594,32 @@ mod tests {
         let sender = Sender::new(&name, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
         sender.send([200, 100, 50, 255]);
         assert!(!picture([200, 100, 50, 255], 32).blue_first);
+    }
+
+    /// The background and the soft edge are pixels that VTube Studio really sent.
+    #[test]
+    fn a_coloured_background_leaves_only_the_model() {
+        let purple = [186, 139, 211, 0];
+        let model = [[126, 98, 145, 103], [185, 138, 210, 1], [255, 254, 253, 255]];
+        let mut pixels = [purple.repeat(2000), model.concat()].concat();
+        remove_background(&mut pixels);
+        let (background, model) = pixels.split_at(2000 * 4);
+        assert!(background.iter().all(|&byte| byte == 0));
+        assert_eq!(model, [15, 15, 19, 103, 0, 0, 0, 1, 255, 254, 253, 255]);
+    }
+
+    #[test]
+    fn pictures_without_a_background_colour_stay_the_same() {
+        // Light around a model on black, a solid picture, and see-through pixels of every colour.
+        let glow = [[0, 0, 0, 0].repeat(2000), [90, 60, 30, 0].repeat(1000)].concat();
+        let solid = [186, 139, 211, 255].repeat(2000);
+        let many =
+            (0..2000 * 4).map(|i| if i % 4 == 3 { 0 } else { (i / 4 % 251) as u8 }).collect();
+        for pixels in [glow, solid, many] {
+            let mut after = pixels.clone();
+            remove_background(&mut after);
+            assert!(after == pixels);
+        }
     }
 
     #[test]

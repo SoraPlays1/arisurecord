@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, Sense, ViewportCommand, pos2, vec2,
+    self, Align2, Color32, CursorIcon, FontId, Id, Key, PointerButton, Pos2, Rect, Response, Sense,
+    TextureId, ViewportCommand, pos2, vec2,
 };
 use eframe::egui_wgpu::RenderState;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use crate::camera::{Camera, CameraChoice};
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::effects::{Amounts, Effects, LOOKS};
 use crate::gpu::{Screen, Sheet};
-use crate::layout::{Layout, Picture, Scene, Spot, arrange};
+use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange};
 use crate::layout_menu::{self, Choices, Request};
 use crate::library::{Event, Library};
 use crate::modes::{Mode, menu_modes};
@@ -85,6 +86,8 @@ pub struct App {
     audio: Audio,
     screen: Screen,
     camera: Option<Camera>,
+    /// The point of the camera's picture that the mouse is holding.
+    grabbed: Option<Pos2>,
     library: Library,
     frame: LayoutPicture,
     /// The card whose sound was last asked for.
@@ -128,6 +131,7 @@ impl App {
             audio: Audio::start(settings.sound.clone(), settings.volume, settings.muted, wake())?,
             screen: Screen::new(&gpu.device),
             camera: None,
+            grabbed: None,
             library: Library::new(folder, wake()),
             frame: LayoutPicture::default(),
             settings,
@@ -361,15 +365,14 @@ impl App {
         }
     }
 
-    /// Draws the layout, the game and the camera, and returns where they are.
-    fn draw(&self, painter: &egui::Painter, live: bool) -> Scene {
-        let window = painter.clip_rect();
-        let game = self.screen.image();
-        let camera = self.camera.as_ref().and_then(Camera::view);
-        let size = game.map_or(vec2(1920.0, 1080.0), |(_, size)| size);
-        let shape = camera.map(|(_, shape)| shape);
-        let scene = arrange(window, size, shape, &self.settings.layout, self.frame.picture());
+    /// Works out where the layout, the game and the camera are in `window`.
+    fn arrange(&self, window: Rect, camera: Option<Shape>) -> Scene {
+        let game = self.screen.image().map_or(vec2(1920.0, 1080.0), |(_, size)| size);
+        arrange(window, game, camera, &self.settings.layout, self.frame.picture())
+    }
 
+    /// Draws the layout, the game and the camera.
+    fn draw(&self, painter: &egui::Painter, scene: &Scene, camera: Option<TextureId>, live: bool) {
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let show = |image, spot: Spot| {
             painter.with_clip_rect(spot.clip).image(image, spot.rect, whole, Color32::WHITE);
@@ -380,12 +383,12 @@ impl App {
         if let Some(layout) = layout.filter(|_| !has_openings) {
             show(layout, canvas);
         }
-        if let Some((game, _)) = game.filter(|_| live) {
+        if let Some((game, _)) = self.screen.image().filter(|_| live) {
             show(game, scene.game);
         } else {
             painter.rect_filled(scene.game.rect.intersect(scene.game.clip), 0.0, Color32::BLACK);
         }
-        let camera = camera.zip(scene.camera).map(|((image, _), spot)| (image, spot));
+        let camera = camera.zip(scene.camera);
         if let Some((image, spot)) = camera.filter(|_| scene.camera_behind) {
             show(image, spot);
         }
@@ -395,7 +398,6 @@ impl App {
         if let Some((image, spot)) = camera.filter(|_| !scene.camera_behind) {
             show(image, spot);
         }
-        scene
     }
 
     fn choose_mode(&mut self, mode: Option<Mode>) {
@@ -454,10 +456,16 @@ impl eframe::App for App {
 
         let area = ctx.viewport_rect();
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
-        if ui.interact(area, Id::unique("picture"), Sense::click()).double_clicked() {
+        let mouse = ui.interact(area, Id::unique("picture"), Sense::click_and_drag());
+        if mouse.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(&ctx)));
         }
-        let scene = self.draw(&ui.painter().with_clip_rect(area), live);
+        let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
+        let mut scene = self.arrange(area, shape);
+        if drag_camera(&mouse, &mut self.grabbed, &scene, shape, &mut self.settings.layout) {
+            scene = self.arrange(area, shape);
+        }
+        self.draw(&ui.painter().with_clip_rect(area), &scene, image, live);
 
         let mut notices_end = 24.0;
         if let Some((title, hint)) = message(&status) {
@@ -521,6 +529,38 @@ impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool {
         false
     }
+}
+
+/// Lets the mouse pick up the camera and move it. Returns whether it moved.
+fn drag_camera(
+    mouse: &Response,
+    grabbed: &mut Option<Pos2>,
+    scene: &Scene,
+    camera: Option<Shape>,
+    layout: &mut Layout,
+) -> bool {
+    let Some((spot, shape)) = scene.camera.zip(camera) else {
+        *grabbed = None;
+        return false;
+    };
+    let seen = spot.seen(shape.visible);
+    let button = PointerButton::Primary;
+    if mouse.drag_started_by(button) {
+        // A drag only counts after a few pixels, so where the mouse is now can be off the camera.
+        let from = mouse.ctx.input(|i| i.pointer.press_origin()).filter(|&at| seen.contains(at));
+        *grabbed = from.map(|at| ((at - spot.rect.min) / spot.rect.size()).to_pos2());
+    } else if !mouse.dragged_by(button) && !mouse.drag_stopped_by(button) {
+        *grabbed = None;
+    }
+    if let Some((point, at)) = grabbed.zip(mouse.interact_pointer_pos()) {
+        mouse.ctx.set_cursor_icon(CursorIcon::Grabbing);
+        scene.drag(layout, shape.visible, point, at);
+        return true;
+    }
+    if mouse.hover_pos().is_some_and(|at| seen.contains(at)) && !mouse.dragged() {
+        mouse.ctx.set_cursor_icon(CursorIcon::Grab);
+    }
+    false
 }
 
 /// The layout picture on the graphics card.
@@ -763,6 +803,56 @@ mod tests {
         assert_eq!(settings, expected);
         assert!(!settings.effects.on);
         assert_eq!(settings.layout, Layout::default());
+    }
+
+    /// Moves the mouse as a person would, over a webcam in the bottom right corner.
+    #[test]
+    fn mouse_moves_the_camera() {
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let whole = Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0));
+        let camera = Some(Shape { size: vec2(1280.0, 720.0), visible: whole });
+        let drag = |button, from: Pos2, to: Pos2| {
+            let ctx = egui::Context::default();
+            let (mut layout, mut grabbed) = (Layout::default(), None);
+            let mut frame = |events| {
+                let input =
+                    egui::RawInput { screen_rect: Some(window), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let mouse = ui.interact(window, Id::unique("test"), Sense::click_and_drag());
+                    let scene = arrange(window, vec2(1920.0, 1080.0), camera, &layout, None);
+                    drag_camera(&mouse, &mut grabbed, &scene, camera, &mut layout);
+                });
+                output.textures_delta.clear();
+                output.platform_output.cursor_icon
+            };
+            let press = |pos, pressed| {
+                let modifiers = egui::Modifiers::NONE;
+                egui::Event::PointerButton { pos, button, pressed, modifiers }
+            };
+            frame(vec![]);
+            frame(vec![egui::Event::PointerMoved(from)]);
+            let over = frame(vec![]);
+            frame(vec![press(from, true)]);
+            frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            let during = frame(vec![]);
+            // The last movement often comes together with the release.
+            frame(vec![egui::Event::PointerMoved(to), press(to, false)]);
+            // Without the button the mouse must have let go.
+            frame(vec![egui::Event::PointerMoved(from)]);
+            let scene = arrange(window, vec2(1920.0, 1080.0), camera, &layout, None);
+            (scene.camera.unwrap().rect.min, [over, during])
+        };
+
+        // The camera is 400 by 225, so it starts at 1200, 675.
+        let (primary, camera) = (PointerButton::Primary, pos2(1300.0, 700.0));
+        let (corner, cursors) = drag(primary, camera, pos2(600.0, 300.0));
+        assert!((corner - pos2(500.0, 275.0)).length() < 1.0, "{corner:?}");
+        assert_eq!(cursors, [CursorIcon::Grab, CursorIcon::Grabbing]);
+        // Beside the camera there is nothing to hold, and the other button does not hold it.
+        let start = pos2(1200.0, 675.0);
+        let beside = drag(primary, pos2(300.0, 300.0), camera);
+        assert_eq!(beside, (start, [CursorIcon::Default; 2]));
+        assert_eq!(drag(PointerButton::Secondary, camera, pos2(600.0, 300.0)).0, start);
     }
 
     /// Drags across every row of the effects panel, as a mouse would.

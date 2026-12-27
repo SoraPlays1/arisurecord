@@ -54,6 +54,7 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
         if ui.selectable_label(chosen, camera.name()).clicked() && !chosen {
             layout.size = camera.usual_size();
             layout.camera = Some(camera);
+            layout.dragged = None;
         }
     }
     if let Some(problem) = &choices.camera_problem {
@@ -69,7 +70,8 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
         egui::Grid::new("places").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
             for row in Place::ROWS {
                 for place in row {
-                    let chosen = in_opening.is_none() && layout.place == place;
+                    let chosen =
+                        in_opening.is_none() && layout.dragged.is_none() && layout.place == place;
                     // Empty buttons in rows look like a small screen, which explains itself.
                     let color = if chosen {
                         ui.visuals().selection.bg_fill
@@ -78,8 +80,7 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
                     };
                     let button = Button::new("").fill(color).min_size(vec2(38.0, 22.0));
                     if ui.add(button).on_hover_text(place.name()).clicked() {
-                        layout.place = place;
-                        layout.opening = Opening::Unused;
+                        layout.use_place(place);
                     }
                 }
                 ui.end_row();
@@ -90,25 +91,27 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
             for i in 0..openings.saturating_sub(1) {
                 let name = format!("In the layout's window {}", i + 1);
                 if ui.selectable_label(in_opening == Some(i), name).clicked() {
-                    layout.opening = Opening::Number(i);
+                    layout.use_opening(Opening::Number(i));
                 }
             }
             if in_opening.is_some() {
                 return;
             }
             let mut percent = (layout.size * 100.0).round();
-            let slider = egui::Slider::new(&mut percent, 10.0..=100.0)
+            let sizes = Layout::SIZES.start() * 100.0..=Layout::SIZES.end() * 100.0;
+            let slider = egui::Slider::new(&mut percent, sizes)
                 .custom_formatter(|value, _| format!("{value:.0}%"))
                 .text("Size");
             if ui.add(slider).changed() {
                 layout.size = percent / 100.0;
             }
             // In a layout's window the game already has its own place.
-            if openings == 0 && layout.place != Place::Middle {
+            if openings == 0 && layout.dragged.is_none() && layout.place != Place::Middle {
                 ui.checkbox(&mut layout.make_room, "Keep the camera off the game");
             }
         });
     });
+    note(ui, "You can also drag the camera with the mouse.", false);
 }
 
 fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
@@ -160,7 +163,7 @@ fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
 /// Switches to another layout. The camera goes to that layout's own camera window, if it has one.
 pub fn choose(layout: &mut Layout, picture: Option<&Path>) {
     layout.picture = picture.map(Path::to_path_buf);
-    layout.opening = Opening::Automatic;
+    layout.use_opening(Opening::Automatic);
 }
 
 fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
@@ -174,6 +177,7 @@ mod tests {
 
     use super::*;
     use crate::devices::SavedCard;
+    use crate::layout::Dragged;
 
     /// Clicks everywhere in the menu, one spot at a time, and returns every layout that gave.
     fn click_everywhere(start: &Layout, choices: &Choices) -> (Vec<Layout>, Vec<Request>) {
@@ -236,6 +240,15 @@ mod tests {
         assert!(layouts.iter().any(|l| l.picture.as_deref() == Some(Path::new("Blue.png"))));
         assert!(layouts.iter().any(|layout| layout.size != start.size));
         assert_eq!(requests, [Request::AddLayout, Request::ShowFolder]);
+
+        // A place also takes the camera back from where the mouse left it.
+        let dragged = Dragged { point: pos2(0.5, 0.5), at: pos2(0.3, 0.3) };
+        let moved = Layout { dragged: Some(dragged), ..start.clone() };
+        let (layouts, _) = click_everywhere(&moved, &choices);
+        for place in Place::ROWS.into_iter().flatten() {
+            let there = |layout: &Layout| layout.place == place && layout.dragged.is_none();
+            assert!(layouts.iter().any(there), "{place:?}");
+        }
 
         // Making room is offered as soon as the camera is not in the middle.
         let corner = Layout { place: Place::TopLeft, ..start };
