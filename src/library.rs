@@ -1,6 +1,6 @@
-//! The layout pictures people have added, kept in a folder of their own.
+//! The pictures people have added, with a folder for layouts and another one for stickers.
 //!
-//! Pictures are copied there, so a layout keeps working after its original is moved or deleted.
+//! Pictures are copied there, so they keep working after the original is moved or deleted.
 //! Everything slow happens on other threads, because the game must not stutter.
 
 use std::ffi::OsString;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{fs, io, thread};
 
+use image::{DynamicImage, ImageDecoder, ImageResult, RgbaImage};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -16,31 +17,42 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::w;
-
-use crate::layout::Picture;
+use windows::core::{HSTRING, w};
 
 const KINDS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+/// Pictures larger than this in either direction do not fit in every graphics card.
+const LARGEST: u32 = 8192;
 
-pub enum Event {
-    /// A layout was added to the folder under this name.
+pub enum Event<T> {
+    /// A picture was added to the folder under this name.
     Added(PathBuf),
-    Opened(PathBuf, Result<Picture, String>),
+    Opened(PathBuf, Result<T, String>),
     NotAdded(String),
 }
 
-pub struct Library {
+/// Turns a file into what it is used as.
+type Load<T> = fn(&Path) -> ImageResult<T>;
+
+pub struct Library<T> {
     folder: PathBuf,
-    events: Arc<Mutex<Vec<Event>>>,
+    /// The title of the window for choosing a picture.
+    title: &'static str,
+    load: Load<T>,
+    events: Arc<Mutex<Vec<Event<T>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl Library {
-    pub fn new(folder: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self { folder, events: Arc::default(), wake: Arc::new(wake) }
+impl<T: Send + 'static> Library<T> {
+    pub fn new(
+        folder: PathBuf,
+        title: &'static str,
+        load: Load<T>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self { folder, title, load, events: Arc::default(), wake: Arc::new(wake) }
     }
 
-    /// The file names of all layouts, in alphabetical order.
+    /// The file names of all pictures, in alphabetical order.
     pub fn names(&self) -> Vec<PathBuf> {
         let Ok(files) = fs::read_dir(&self.folder) else { return Vec::new() };
         let mut names: Vec<PathBuf> = files
@@ -53,26 +65,26 @@ impl Library {
     }
 
     /// What has finished since the last call.
-    pub fn events(&self) -> Vec<Event> {
+    pub fn events(&self) -> Vec<Event<T>> {
         std::mem::take(&mut self.events.lock().unwrap())
     }
 
-    /// Reads a layout. It arrives as [`Event::Opened`].
+    /// Reads a picture. It arrives as [`Event::Opened`].
     pub fn open(&self, name: PathBuf) {
-        let path = self.folder.join(&name);
-        self.run(move || Some(Event::Opened(name, load(&path))));
+        let (path, load) = (self.folder.join(&name), self.load);
+        self.run(move || Some(Event::Opened(name, load(&path).map_err(explain))));
     }
 
     /// Lets the person choose a picture and copies it into the folder.
     pub fn add(&self) {
         // The dialog belongs to the window that was just clicked, so it opens in front of it.
         let owner = unsafe { GetForegroundWindow() }.0 as isize;
-        let folder = self.folder.clone();
+        let (folder, title, load) = (self.folder.clone(), self.title, self.load);
         self.run(move || {
-            let chosen = choose_file(HWND(owner as *mut _))?;
+            let chosen = choose_file(HWND(owner as *mut _), title)?;
             // Checked first, so the folder only gets pictures that work.
             Some(match load(&chosen) {
-                Err(problem) => Event::NotAdded(problem),
+                Err(error) => Event::NotAdded(explain(error)),
                 Ok(_) => match copy_into(&folder, &chosen) {
                     Ok(name) => Event::Added(name),
                     Err(error) => Event::NotAdded(format!("The picture can't be copied: {error}")),
@@ -81,13 +93,13 @@ impl Library {
         });
     }
 
-    /// Shows the folder in Explorer, where layouts can be renamed or removed.
+    /// Shows the folder in Explorer, where pictures can be renamed or removed.
     pub fn show_folder(&self) {
         let _ = fs::create_dir_all(&self.folder);
         let _ = std::process::Command::new("explorer.exe").arg(&self.folder).spawn();
     }
 
-    fn run(&self, work: impl FnOnce() -> Option<Event> + Send + 'static) {
+    fn run(&self, work: impl FnOnce() -> Option<Event<T>> + Send + 'static) {
         let (events, wake) = (self.events.clone(), self.wake.clone());
         thread::spawn(move || {
             if let Some(event) = work() {
@@ -103,14 +115,39 @@ fn is_picture(name: &Path) -> bool {
     KINDS.contains(&kind.as_str())
 }
 
-fn load(path: &Path) -> Result<Picture, String> {
-    Picture::load(path).map_err(|error| match error {
+/// Reads a picture file, the right way up.
+pub fn read_picture(path: &Path) -> ImageResult<RgbaImage> {
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(LARGEST);
+    limits.max_image_height = Some(LARGEST);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    // Phones save photos lying on their side, with a note on how to turn them.
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture.into_rgba8())
+}
+
+/// Multiplies the colours by alpha, which is how pictures are drawn.
+pub fn multiply_alpha(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for color in &mut pixel[..3] {
+            *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+fn explain(error: image::ImageError) -> String {
+    match error {
         image::ImageError::IoError(error) if error.kind() == io::ErrorKind::NotFound => {
-            "That picture is no longer in the layouts folder.".into()
+            "That picture is no longer in its folder.".into()
         }
         image::ImageError::Limits(_) => "That picture is too large. 1920 × 1080 is ideal.".into(),
         _ => "That file can't be used. Choose a PNG, JPG or WebP picture.".into(),
-    })
+    }
 }
 
 /// Copies a file into the folder without replacing another one, and returns its name there.
@@ -140,12 +177,12 @@ fn copy_into(folder: &Path, file: &Path) -> io::Result<PathBuf> {
 }
 
 /// Shows Windows' own dialog. Returns nothing if it was cancelled.
-fn choose_file(owner: HWND) -> Option<PathBuf> {
+fn choose_file(owner: HWND, title: &str) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetTitle(w!("Choose a layout picture")).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
         let kinds =
             COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp") };
         dialog.SetFileTypes(&[kinds]).ok()?;
@@ -162,6 +199,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::layout::Picture;
 
     /// A folder that is removed again after the test.
     struct Folder(PathBuf);
@@ -182,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_never_replace_another_layout() {
+    fn copies_never_replace_another_picture() {
         let (from, library) = (Folder::new("from"), Folder::new("library"));
         let file = from.0.join("My layout.png");
         fs::write(&file, b"first").unwrap();
@@ -208,7 +246,7 @@ mod tests {
         });
         frame.save(folder.0.join("Frame.png")).unwrap();
 
-        let library = Library::new(folder.0.clone(), || ());
+        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
         let names = library.names();
         assert_eq!(names, ["a.webp", "b.PNG", "Frame.png"].map(PathBuf::from));
 

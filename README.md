@@ -10,6 +10,7 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Keeps sound in step with the picture instead of letting it fall behind
 - Can sharpen the picture, change its colors, or make it look like an old TV
 - Shows your webcam or VTube Studio model with the game, and fits the game into your own stream layout
+- Lets you put your own pictures on the screen, such as a logo or a drawing
 - Updates itself with one click
 
 It does not record, and it does not broadcast to Twitch or YouTube.
@@ -79,6 +80,16 @@ Click **Layout**, then **Add a layout…**, and choose a picture. A PNG of 1920 
 - **Without see-through windows:** the picture becomes the background, with the game on top.
 
 You can add as many layouts as you like and switch between them. **Open folder** shows them in Explorer, where you can rename, remove or share them. Moving pictures such as GIFs and videos are not supported.
+
+### Put pictures on the screen
+
+1. Click **Layout**, then **Add a picture…**, and choose a PNG, JPG or WebP. It appears on top of the game, your layout and your camera.
+2. Drag it to where you want it. It sticks to the edges when it comes close.
+3. Drag one of its corners to make it smaller or larger, or use its slider in the **Layout** menu.
+
+You can add as many pictures as you like. Untick one to hide it, and tick it to bring it back in the same place. When two of them overlap, **Front** puts one on top of the others. To remove a picture for good, untick it, click **Open folder** under the pictures and delete its file.
+
+A PNG keeps its see-through parts, and the mouse reaches through them to what is behind. A see-through PNG of 1920 × 1080, such as a frame, covers the whole screen from the start.
 
 ### Show it in Discord
 

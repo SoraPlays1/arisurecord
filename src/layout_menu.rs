@@ -1,11 +1,13 @@
-//! The Layout menu: which camera to show, where it goes, and the picture around the game.
+//! The Layout menu: which camera to show, where it goes, the picture around the game, and the
+//! stickers. People know those simply as pictures.
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Button, Color32, RichText, vec2};
+use eframe::egui::{self, Align, Button, Color32, RichText, vec2};
 
 use crate::camera::CameraChoice;
 use crate::layout::{Layout, Opening, Picture, Place};
+use crate::stickers::{Placed, Sticker};
 
 /// What can be chosen now.
 #[derive(Default)]
@@ -17,13 +19,18 @@ pub struct Choices<'a> {
     pub picture: Option<&'a Picture>,
     pub camera_problem: Option<String>,
     pub layout_problem: Option<&'a str>,
+    /// The file names of the pictures people have added as stickers.
+    pub stickers: Vec<PathBuf>,
+    pub sticker_problem: Option<String>,
 }
 
 /// Something the menu cannot do by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     AddLayout,
-    ShowFolder,
+    ShowLayouts,
+    AddSticker,
+    ShowStickers,
 }
 
 pub fn panel(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
@@ -36,7 +43,9 @@ pub fn panel(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Optio
         .show(ui, |ui| {
             camera(ui, layout, choices);
             ui.separator();
-            pictures(ui, layout, choices)
+            let request = pictures(ui, layout, choices);
+            ui.separator();
+            stickers(ui, layout, choices).or(request)
         })
         .inner
 }
@@ -155,9 +164,84 @@ fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
             return Some(Request::AddLayout);
         }
         let folder = ui.button("Open folder").on_hover_text("Rename or remove your layouts");
-        folder.clicked().then_some(Request::ShowFolder)
+        folder.clicked().then_some(Request::ShowLayouts)
     })
     .inner
+}
+
+fn stickers(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
+    ui.strong("Pictures");
+    let shown = layout.stickers.iter().filter(|sticker| sticker.shown);
+    let several = shown.clone().count() > 1;
+    // A shown picture stays in the list after its file was removed, so it can be hidden.
+    let missing =
+        shown.map(|sticker| &sticker.name).filter(|name| !choices.stickers.contains(name));
+    let names: Vec<PathBuf> = choices.stickers.iter().chain(missing).cloned().collect();
+    for name in names {
+        sticker(ui, &mut layout.stickers, name, several);
+    }
+    if let Some(problem) = &choices.sticker_problem {
+        note(ui, problem, true);
+    }
+    let help = if layout.stickers.iter().any(|sticker| sticker.shown) {
+        "Drag a picture to move it, or drag one of its corners to change its size."
+    } else {
+        "Put your own pictures on the screen, such as a logo or a drawing."
+    };
+    note(ui, help, false);
+    ui.horizontal(|ui| {
+        if ui.button("Add a picture…").clicked() {
+            return Some(Request::AddSticker);
+        }
+        let folder = ui.button("Open folder").on_hover_text("Rename or remove your pictures");
+        folder.clicked().then_some(Request::ShowStickers)
+    })
+    .inner
+}
+
+/// One line of the list: whether the picture is shown, its size, and whether it lies on top.
+fn sticker(ui: &mut egui::Ui, stickers: &mut Vec<Sticker>, name: PathBuf, several: bool) {
+    let found = stickers.iter().position(|sticker| sticker.name == name);
+    let was_shown = found.is_some_and(|i| stickers[i].shown);
+    let mut shown = was_shown;
+    let mut to_front = false;
+    ui.horizontal(|ui| {
+        let line = egui::Layout::right_to_left(Align::Center);
+        ui.with_layout(line, |ui| {
+            if let Some(i) = found.filter(|_| was_shown) {
+                let front = Button::new("Front").small();
+                if several {
+                    let help = "Put it on top of the other pictures";
+                    to_front = ui.add(front).on_hover_text(help).clicked();
+                }
+                if let Some(placed) = &mut stickers[i].placed {
+                    let mut percent = (placed.size * 100.0).round();
+                    let sizes = Placed::SIZES.start() * 100.0..=Placed::SIZES.end() * 100.0;
+                    ui.spacing_mut().slider_width = 80.0;
+                    let slider = egui::Slider::new(&mut percent, sizes)
+                        .custom_formatter(|value, _| format!("{value:.0}%"));
+                    if ui.add(slider).on_hover_text("Size").changed() {
+                        placed.size = percent / 100.0;
+                    }
+                }
+            }
+            // The name gets the room that is left, and a long one is cut short.
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let text = name.file_stem().unwrap_or_default().to_string_lossy();
+                ui.checkbox(&mut shown, text);
+            });
+        });
+    });
+    match found {
+        Some(i) if to_front => {
+            let sticker = stickers.remove(i);
+            stickers.push(sticker);
+        }
+        Some(i) => stickers[i].shown = shown,
+        None if shown => stickers.push(Sticker { name, shown, placed: None }),
+        None => {}
+    }
 }
 
 /// Switches to another layout. The camera goes to that layout's own camera window, if it has one.
@@ -182,7 +266,7 @@ mod tests {
     /// Clicks everywhere in the menu, one spot at a time, and returns every layout that gave.
     fn click_everywhere(start: &Layout, choices: &Choices) -> (Vec<Layout>, Vec<Request>) {
         let (mut layouts, mut requests) = (Vec::new(), Vec::new());
-        for y in (4..420).step_by(8) {
+        for y in (4..560).step_by(8) {
             for x in (10..330).step_by(16) {
                 let ctx = egui::Context::default();
                 let mut layout = start.clone();
@@ -239,7 +323,11 @@ mod tests {
         assert!(layouts.iter().any(|layout| layout.picture.is_none()));
         assert!(layouts.iter().any(|l| l.picture.as_deref() == Some(Path::new("Blue.png"))));
         assert!(layouts.iter().any(|layout| layout.size != start.size));
-        assert_eq!(requests, [Request::AddLayout, Request::ShowFolder]);
+        for request in
+            [Request::AddLayout, Request::ShowLayouts, Request::AddSticker, Request::ShowStickers]
+        {
+            assert!(requests.contains(&request), "{request:?}");
+        }
 
         // A place also takes the camera back from where the mouse left it.
         let dragged = Dragged { point: pos2(0.5, 0.5), at: pos2(0.3, 0.3) };
@@ -254,6 +342,42 @@ mod tests {
         let corner = Layout { place: Place::TopLeft, ..start };
         let (layouts, _) = click_everywhere(&corner, &choices);
         assert!(layouts.iter().any(|layout| layout.make_room));
+    }
+
+    #[test]
+    fn pictures_can_be_shown_hidden_resized_and_put_on_top() {
+        let sticker = |name: &str, shown| {
+            let at = Dragged { point: pos2(0.5, 0.5), at: pos2(0.5, 0.5) };
+            Sticker { name: name.into(), shown, placed: Some(Placed { size: 0.4, at }) }
+        };
+        let long = "A name that is much too long to fit on one line of this small menu.png";
+        let names = ["Hidden.png", "New.png", long, "Second.png"].map(PathBuf::from);
+        let choices = Choices { stickers: names.to_vec(), ..Choices::default() };
+        let start = Layout {
+            // The last one is no longer in the folder.
+            stickers: vec![
+                sticker(long, true),
+                sticker("Hidden.png", false),
+                sticker("Second.png", true),
+                sticker("Gone.png", true),
+            ],
+            ..Layout::default()
+        };
+        let (layouts, _) = click_everywhere(&start, &choices);
+        let any = |check: &dyn Fn(&[Sticker]) -> bool| layouts.iter().any(|l| check(&l.stickers));
+        for i in 0..4 {
+            assert!(any(&|s| s.len() == 4 && s[i].shown != start.stickers[i].shown), "{i}");
+        }
+        let new = Sticker { name: "New.png".into(), shown: true, placed: None };
+        assert!(any(&|s| s.last() == Some(&new)));
+        for i in [0, 2, 3] {
+            assert!(any(&|s| s[i].placed != start.stickers[i].placed), "size of {i}");
+            let name = &start.stickers[i].name;
+            let on_top = any(&|s| s.len() == 4 && s[3].name == *name && s[3].shown);
+            assert!(on_top, "{name:?} on top");
+        }
+        // Nothing else changes the hidden one.
+        assert!(!any(&|s| s[1].name == start.stickers[1].name && s[1].placed.unwrap().size != 0.4));
     }
 
     /// The real menu opens upwards from a button, and gets longer when a camera is chosen.

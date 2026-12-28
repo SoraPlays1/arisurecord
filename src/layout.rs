@@ -7,6 +7,8 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::CameraChoice;
+use crate::library::{multiply_alpha, read_picture};
+use crate::stickers::Sticker;
 
 /// A spot for the camera.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,16 +66,61 @@ pub enum Opening {
     Unused,
 }
 
-/// Where someone dragged the camera to: one point of its picture, and where that point belongs.
+/// Where someone dragged the camera or a sticker to: one point of it, and where that point belongs.
 ///
-/// The point is on the side of the model that is nearest to an edge. So a model that stands on the
-/// bottom edge still stands there after its size changes.
+/// The point is on the side that is nearest to an edge. So a model that stands on the bottom edge
+/// still stands there after its size changes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dragged {
-    /// From (0, 0) to (1, 1) on the camera's picture.
+    /// From (0, 0) to (1, 1) on the picture that was dragged.
     pub point: Pos2,
-    /// The same on the stage, and further out when part of the camera is outside.
+    /// The same on the stage, and further out when part of the picture is outside.
     pub at: Pos2,
+}
+
+impl Dragged {
+    /// Remembers where a picture is. `visible` is the part of it that is not see-through.
+    pub fn new(rect: Rect, visible: Rect, stage: Rect) -> Self {
+        // 0 at the left or top edge, 1 at the right or bottom edge.
+        let nearness = |before: f32, after: f32, full: f32| {
+            if before + after > 1.0 { (before / (before + after)).clamp(0.0, 1.0) } else { full }
+        };
+        let seen = part(rect, visible);
+        let side = vec2(
+            nearness(seen.min.x - stage.min.x, stage.max.x - seen.max.x, 0.5),
+            // A model as tall as the stage stands on the floor.
+            nearness(seen.min.y - stage.min.y, stage.max.y - seen.max.y, 1.0),
+        );
+        let point = visible.min + visible.size() * side;
+        let at = (rect.min + rect.size() * point.to_vec2() - stage.min) / stage.size();
+        Self { point, at: at.to_pos2() }
+    }
+
+    /// Where the picture is now that it is this large.
+    pub fn rect(self, size: Vec2, visible: Rect, scene: &Scene) -> Rect {
+        let stage = scene.stage;
+        let corner = stage.min + stage.size() * self.at.to_vec2() - size * self.point.to_vec2();
+        let rect = Rect::from_min_size(corner, size);
+        // In a window of another shape it could be out of sight, and then nobody could grab it.
+        let middle = part(rect, visible).center();
+        rect.translate(scene.canvas.clamp(middle) - middle)
+    }
+}
+
+/// Closer than this to an edge of the stage, things stick to it.
+pub const STICKS: f32 = 12.0;
+
+/// Moves a picture onto the edges of the stage that it nearly touches.
+pub fn stick(rect: Rect, visible: Rect, stage: Rect) -> Rect {
+    let seen = part(rect, visible);
+    let stick = |low: f32, high: f32| {
+        let near = if high.abs() < low.abs() { high } else { low };
+        if near.abs() < STICKS { near } else { 0.0 }
+    };
+    rect.translate(vec2(
+        stick(stage.min.x - seen.min.x, stage.max.x - seen.max.x),
+        stick(stage.min.y - seen.min.y, stage.max.y - seen.max.y),
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +137,8 @@ pub struct Layout {
     pub make_room: bool,
     /// The layout picture's file name.
     pub picture: Option<PathBuf>,
+    /// The last one lies on top of the others.
+    pub stickers: Vec<Sticker>,
 }
 
 impl Layout {
@@ -129,11 +178,12 @@ impl Default for Layout {
             size: 0.25,
             make_room: false,
             picture: None,
+            stickers: Vec::new(),
         }
     }
 }
 
-/// The size of the camera's picture, and which part of it is not see-through.
+/// The size of a picture, and which part of it is not see-through.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
     pub size: Vec2,
@@ -159,8 +209,8 @@ impl Spot {
 pub struct Scene {
     /// Where the layout picture goes.
     pub canvas: Rect,
-    /// What the camera's size and position are measured on. Over a layout with openings that is the
-    /// whole picture, and otherwise the game.
+    /// What the camera's and the stickers' sizes and positions are measured on. Over a layout with
+    /// openings that is the whole picture, and otherwise the game.
     pub stage: Rect,
     pub game: Spot,
     pub camera: Option<Spot>,
@@ -206,12 +256,8 @@ pub fn arrange(
     let shape = shape * (base.height() / (shape.y * camera.visible.height())).min(1.0);
     let seen = shape * camera.visible.size();
 
-    if let Some(Dragged { point, at }) = layout.dragged {
-        let corner = stage.min + stage.size() * at.to_vec2() - shape * point.to_vec2();
-        let rect = Rect::from_min_size(corner, shape);
-        // In a window of another shape it could be out of sight, and then nobody could grab it.
-        let middle = part(rect, camera.visible).center();
-        let rect = rect.translate(canvas.clamp(middle) - middle);
+    if let Some(dragged) = layout.dragged {
+        let rect = dragged.rect(shape, camera.visible, &scene);
         scene.camera = Some(Spot { rect, clip: canvas });
         return scene;
     }
@@ -244,8 +290,6 @@ impl Scene {
     /// Moves the camera so that `grabbed`, a point of its picture, comes to the mouse. `visible` is
     /// the part of its picture that is not see-through.
     pub fn drag(&self, layout: &mut Layout, visible: Rect, grabbed: Pos2, mouse: Pos2) {
-        /// Closer than this to an edge of the stage, the camera sticks to it.
-        const STICKS: f32 = 12.0;
         let Some(Spot { rect, .. }) = self.camera else { return };
         let stage = self.stage;
         if layout.dragged.is_none() {
@@ -255,34 +299,12 @@ impl Scene {
         }
         let size = rect.size() * (layout.size * stage.width() / rect.width()).min(1.0);
         let rect = Rect::from_min_size(mouse - size * grabbed.to_vec2(), size);
-        let seen = part(rect, visible);
-        let stick = |low: f32, high: f32| {
-            let near = if high.abs() < low.abs() { high } else { low };
-            if near.abs() < STICKS { near } else { 0.0 }
-        };
-        let to_edge = vec2(
-            stick(stage.min.x - seen.min.x, stage.max.x - seen.max.x),
-            stick(stage.min.y - seen.min.y, stage.max.y - seen.max.y),
-        );
-        let (rect, seen) = (rect.translate(to_edge), seen.translate(to_edge));
-
-        // 0 at the left or top edge, 1 at the right or bottom edge.
-        let nearness = |before: f32, after: f32, full: f32| {
-            if before + after > 1.0 { (before / (before + after)).clamp(0.0, 1.0) } else { full }
-        };
-        let side = vec2(
-            nearness(seen.min.x - stage.min.x, stage.max.x - seen.max.x, 0.5),
-            // A model as tall as the stage stands on the floor.
-            nearness(seen.min.y - stage.min.y, stage.max.y - seen.max.y, 1.0),
-        );
-        let point = visible.min + visible.size() * side;
-        let at = (rect.min + rect.size() * point.to_vec2() - stage.min) / stage.size();
-        layout.dragged = Some(Dragged { point, at: at.to_pos2() });
+        layout.dragged = Some(Dragged::new(stick(rect, visible, stage), visible, stage));
     }
 }
 
 /// The part of `whole` that `share` describes, where (0, 0) to (1, 1) is all of it.
-fn part(whole: Rect, share: Rect) -> Rect {
+pub fn part(whole: Rect, share: Rect) -> Rect {
     let at = |p: Pos2| whole.min + p.to_vec2() * whole.size();
     Rect::from_min_max(at(share.min), at(share.max))
 }
@@ -329,8 +351,6 @@ pub struct Picture {
     pub pixels: Vec<u8>,
 }
 
-/// Pictures larger than this in either direction do not fit in every graphics card.
-const LARGEST: u32 = 8192;
 /// Smaller see-through areas are decoration. A share of the whole picture.
 const SMALLEST_OPENING: f32 = 0.004;
 /// Pixels more solid than this are part of the frame.
@@ -338,12 +358,7 @@ const SEE_THROUGH: u8 = 64;
 
 impl Picture {
     pub fn load(path: &Path) -> Result<Self, image::ImageError> {
-        let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(LARGEST);
-        limits.max_image_height = Some(LARGEST);
-        reader.limits(limits);
-        let picture = reader.decode()?.into_rgba8();
+        let picture = read_picture(path)?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         Ok(Self::new(width, height, picture.into_raw()))
     }
@@ -351,12 +366,7 @@ impl Picture {
     fn new(width: usize, height: usize, mut pixels: Vec<u8>) -> Self {
         let clear: Vec<bool> =
             pixels.as_chunks::<4>().0.iter().map(|p| p[3] < SEE_THROUGH).collect();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            let alpha = u16::from(pixel[3]);
-            for color in &mut pixel[..3] {
-                *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
-            }
-        }
+        multiply_alpha(&mut pixels);
         let size = vec2(width as f32, height as f32);
         Self { size, openings: openings(&clear, width, height), pixels }
     }

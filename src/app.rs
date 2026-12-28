@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, Key, PointerButton, Pos2, Rect, Response, Sense,
-    TextureId, ViewportCommand, pos2, vec2,
+    self, Align2, Color32, CursorIcon, FontId, Id, Key, Rect, Sense, Stroke, StrokeKind, TextureId,
+    Vec2, ViewportCommand, pos2, vec2,
 };
 use eframe::egui_wgpu::RenderState;
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,13 @@ use crate::camera::{Camera, CameraChoice};
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::effects::{Amounts, Effects, LOOKS};
 use crate::gpu::{Screen, Sheet};
-use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange};
+use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange, part};
 use crate::layout_menu::{self, Choices, Request};
 use crate::library::{Event, Library};
 use crate::modes::{Mode, menu_modes};
+use crate::mouse::{self, CORNERS, Hold};
 use crate::spout;
+use crate::stickers::Album;
 use crate::update::{self, Failure, Updater};
 use crate::video::{self, Phase, Problem, Video};
 
@@ -86,10 +88,11 @@ pub struct App {
     audio: Audio,
     screen: Screen,
     camera: Option<Camera>,
-    /// The point of the camera's picture that the mouse is holding.
-    grabbed: Option<Pos2>,
-    library: Library,
+    /// What the mouse is moving.
+    held: Option<Hold>,
+    library: Library<Picture>,
     frame: LayoutPicture,
+    album: Album,
     /// The card whose sound was last asked for.
     sound_card: Option<Card>,
     menu_open: bool,
@@ -120,7 +123,8 @@ impl App {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW_SIZE));
         }
 
-        let folder = eframe::storage_dir(crate::NAME).unwrap_or_default().with_file_name("layouts");
+        let folder =
+            |name| eframe::storage_dir(crate::NAME).unwrap_or_default().with_file_name(name);
 
         let wake = || {
             let ctx = cc.egui_ctx.clone();
@@ -131,9 +135,15 @@ impl App {
             audio: Audio::start(settings.sound.clone(), settings.volume, settings.muted, wake())?,
             screen: Screen::new(&gpu.device),
             camera: None,
-            grabbed: None,
-            library: Library::new(folder, wake()),
+            held: None,
+            library: Library::new(
+                folder("layouts"),
+                "Choose a layout picture",
+                Picture::load,
+                wake(),
+            ),
             frame: LayoutPicture::default(),
+            album: Album::new(folder("pictures"), wake()),
             settings,
             sound_card: None,
             menu_open: false,
@@ -289,7 +299,7 @@ impl App {
     }
 
     fn layout_menu(&mut self, ui: &mut egui::Ui, status: &video::Status) -> bool {
-        let button = ui.button("Layout").on_hover_text("Camera, VTube Studio and stream layouts");
+        let button = ui.button("Layout").on_hover_text("Camera, stream layouts and pictures");
         let mut request = None;
         let open = egui::Popup::from_toggle_button_response(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -310,6 +320,8 @@ impl App {
                     picture: self.frame.picture(),
                     camera_problem: self.camera.as_ref().and_then(Camera::problem),
                     layout_problem: self.frame.problem.as_deref(),
+                    stickers: self.album.names(),
+                    sticker_problem: self.album.problem(),
                 };
                 request = layout_menu::panel(ui, &mut self.settings.layout, &choices);
             })
@@ -319,7 +331,9 @@ impl App {
                 self.frame.problem = None;
                 self.library.add();
             }
-            Some(Request::ShowFolder) => self.library.show_folder(),
+            Some(Request::ShowLayouts) => self.library.show_folder(),
+            Some(Request::AddSticker) => self.album.add(),
+            Some(Request::ShowStickers) => self.album.show_folder(),
             None => {}
         }
         open
@@ -371,7 +385,7 @@ impl App {
         arrange(window, game, camera, &self.settings.layout, self.frame.picture())
     }
 
-    /// Draws the layout, the game and the camera.
+    /// Draws the layout, the game, the camera and the stickers.
     fn draw(&self, painter: &egui::Painter, scene: &Scene, camera: Option<TextureId>, live: bool) {
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let show = |image, spot: Spot| {
@@ -397,6 +411,33 @@ impl App {
         }
         if let Some((image, spot)) = camera.filter(|_| !scene.camera_behind) {
             show(image, spot);
+        }
+        let pixels = painter.pixels_per_point();
+        let stickers = &self.settings.layout.stickers;
+        for (sticker, art) in stickers.iter().zip(self.album.arts(stickers)) {
+            let rect = art.and_then(|art| mouse::sticker_rect(sticker, art, scene));
+            let Some(rect) = rect else { continue };
+            if let Some(image) = self.album.image(&sticker.name, rect.width() * pixels) {
+                show(image, Spot { rect, clip: scene.canvas });
+            }
+        }
+    }
+
+    /// Marks the sticker that the mouse is on, with a handle in each corner.
+    fn draw_handles(&self, painter: &egui::Painter, scene: &Scene, hold: Hold) {
+        let stickers = &self.settings.layout.stickers;
+        let arts = self.album.arts(stickers);
+        let marked = hold.sticker().and_then(|i| Some((stickers.get(i)?, (*arts.get(i)?)?)));
+        let Some((sticker, art)) = marked else { return };
+        let Some(rect) = mouse::sticker_rect(sticker, art, scene) else { return };
+        let seen = part(rect, art.shape.visible);
+        // A dark line outside the white one, so that it can be seen on any game.
+        let dark = Stroke::new(1.0, Color32::from_black_alpha(160));
+        painter.rect_stroke(seen.expand(1.0), 0.0, dark, StrokeKind::Outside);
+        painter.rect_stroke(seen, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
+        for corner in CORNERS {
+            let handle = Rect::from_center_size(seen.min + seen.size() * corner, Vec2::splat(8.0));
+            painter.rect(handle, 1.0, Color32::WHITE, dark, StrokeKind::Outside);
         }
     }
 
@@ -439,6 +480,10 @@ impl eframe::App for App {
             }
             self.refresh_camera(ctx, gpu);
             self.refresh_layout(gpu);
+            if self.album.refresh(gpu, &mut self.settings.layout.stickers) {
+                // The menu could cover the new picture, which now wants to be moved.
+                egui::Popup::close_all(ctx);
+            }
         }
         self.shortcuts(ctx);
     }
@@ -462,10 +507,24 @@ impl eframe::App for App {
         }
         let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
         let mut scene = self.arrange(area, shape);
-        if drag_camera(&mouse, &mut self.grabbed, &scene, shape, &mut self.settings.layout) {
+        let layout = &mut self.settings.layout;
+        let arts = self.album.arts(&layout.stickers);
+        let hold = mouse::drag(&mouse, &mut self.held, &scene, shape, &arts, layout);
+        if self.held.is_some() {
             scene = self.arrange(area, shape);
         }
-        self.draw(&ui.painter().with_clip_rect(area), &scene, image, live);
+        let idle = ctx.input(|i| {
+            if i.pointer.hover_pos().is_some() {
+                i.pointer.time_since_last_movement()
+            } else {
+                f32::INFINITY
+            }
+        });
+        let painter = ui.painter().with_clip_rect(area);
+        self.draw(&painter, &scene, image, live);
+        if let Some(hold) = hold.filter(|_| self.held.is_some() || idle < CONTROLS_STAY) {
+            self.draw_handles(&painter, &scene, hold);
+        }
 
         let mut notices_end = 24.0;
         if let Some((title, hint)) = message(&status) {
@@ -484,13 +543,6 @@ impl eframe::App for App {
             notices_end = area.bottom() + 8.0;
         }
 
-        let idle = ctx.input(|i| {
-            if i.pointer.hover_pos().is_some() {
-                i.pointer.time_since_last_movement()
-            } else {
-                f32::INFINITY
-            }
-        });
         let bar_id = Id::unique("controls");
         let on_bar = ctx
             .layer_id_at(ctx.pointer_latest_pos().unwrap_or_default())
@@ -529,38 +581,6 @@ impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool {
         false
     }
-}
-
-/// Lets the mouse pick up the camera and move it. Returns whether it moved.
-fn drag_camera(
-    mouse: &Response,
-    grabbed: &mut Option<Pos2>,
-    scene: &Scene,
-    camera: Option<Shape>,
-    layout: &mut Layout,
-) -> bool {
-    let Some((spot, shape)) = scene.camera.zip(camera) else {
-        *grabbed = None;
-        return false;
-    };
-    let seen = spot.seen(shape.visible);
-    let button = PointerButton::Primary;
-    if mouse.drag_started_by(button) {
-        // A drag only counts after a few pixels, so where the mouse is now can be off the camera.
-        let from = mouse.ctx.input(|i| i.pointer.press_origin()).filter(|&at| seen.contains(at));
-        *grabbed = from.map(|at| ((at - spot.rect.min) / spot.rect.size()).to_pos2());
-    } else if !mouse.dragged_by(button) && !mouse.drag_stopped_by(button) {
-        *grabbed = None;
-    }
-    if let Some((point, at)) = grabbed.zip(mouse.interact_pointer_pos()) {
-        mouse.ctx.set_cursor_icon(CursorIcon::Grabbing);
-        scene.drag(layout, shape.visible, point, at);
-        return true;
-    }
-    if mouse.hover_pos().is_some_and(|at| seen.contains(at)) && !mouse.dragged() {
-        mouse.ctx.set_cursor_icon(CursorIcon::Grab);
-    }
-    false
 }
 
 /// The layout picture on the graphics card.
@@ -761,6 +781,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::layout::Dragged;
+    use crate::stickers::{Placed, Sticker};
 
     #[derive(Default)]
     struct Saved(HashMap<String, String>);
@@ -792,6 +814,21 @@ mod tests {
         assert_eq!(storage.0[WINDOW], good);
     }
 
+    /// The settings must survive being written and read again, or everything would be lost.
+    #[test]
+    fn pictures_are_remembered() {
+        let at = Dragged { point: pos2(1.0, 0.25), at: pos2(1.0, -0.1) };
+        let placed = Some(Placed { size: 0.3, at });
+        let mut settings = Settings::default();
+        settings.layout.stickers = vec![
+            Sticker { name: "My ü logo.png".into(), shown: true, placed },
+            Sticker { name: "b.webp".into(), shown: false, placed: None },
+        ];
+        let mut storage = Saved::default();
+        eframe::set_value(&mut storage, SETTINGS, &settings);
+        assert_eq!(eframe::get_value::<Settings>(&storage, SETTINGS), Some(settings));
+    }
+
     /// Settings saved by version 0.3.0, which had no effects.
     #[test]
     fn older_settings_still_load() {
@@ -803,56 +840,6 @@ mod tests {
         assert_eq!(settings, expected);
         assert!(!settings.effects.on);
         assert_eq!(settings.layout, Layout::default());
-    }
-
-    /// Moves the mouse as a person would, over a webcam in the bottom right corner.
-    #[test]
-    fn mouse_moves_the_camera() {
-        let window = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
-        let whole = Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0));
-        let camera = Some(Shape { size: vec2(1280.0, 720.0), visible: whole });
-        let drag = |button, from: Pos2, to: Pos2| {
-            let ctx = egui::Context::default();
-            let (mut layout, mut grabbed) = (Layout::default(), None);
-            let mut frame = |events| {
-                let input =
-                    egui::RawInput { screen_rect: Some(window), events, ..Default::default() };
-                let mut output = ctx.run_ui(input, |ui| {
-                    let mouse = ui.interact(window, Id::unique("test"), Sense::click_and_drag());
-                    let scene = arrange(window, vec2(1920.0, 1080.0), camera, &layout, None);
-                    drag_camera(&mouse, &mut grabbed, &scene, camera, &mut layout);
-                });
-                output.textures_delta.clear();
-                output.platform_output.cursor_icon
-            };
-            let press = |pos, pressed| {
-                let modifiers = egui::Modifiers::NONE;
-                egui::Event::PointerButton { pos, button, pressed, modifiers }
-            };
-            frame(vec![]);
-            frame(vec![egui::Event::PointerMoved(from)]);
-            let over = frame(vec![]);
-            frame(vec![press(from, true)]);
-            frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
-            let during = frame(vec![]);
-            // The last movement often comes together with the release.
-            frame(vec![egui::Event::PointerMoved(to), press(to, false)]);
-            // Without the button the mouse must have let go.
-            frame(vec![egui::Event::PointerMoved(from)]);
-            let scene = arrange(window, vec2(1920.0, 1080.0), camera, &layout, None);
-            (scene.camera.unwrap().rect.min, [over, during])
-        };
-
-        // The camera is 400 by 225, so it starts at 1200, 675.
-        let (primary, camera) = (PointerButton::Primary, pos2(1300.0, 700.0));
-        let (corner, cursors) = drag(primary, camera, pos2(600.0, 300.0));
-        assert!((corner - pos2(500.0, 275.0)).length() < 1.0, "{corner:?}");
-        assert_eq!(cursors, [CursorIcon::Grab, CursorIcon::Grabbing]);
-        // Beside the camera there is nothing to hold, and the other button does not hold it.
-        let start = pos2(1200.0, 675.0);
-        let beside = drag(primary, pos2(300.0, 300.0), camera);
-        assert_eq!(beside, (start, [CursorIcon::Default; 2]));
-        assert_eq!(drag(PointerButton::Secondary, camera, pos2(600.0, 300.0)).0, start);
     }
 
     /// Drags across every row of the effects panel, as a mouse would.

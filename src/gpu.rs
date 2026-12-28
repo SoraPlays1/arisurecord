@@ -379,7 +379,7 @@ fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bytes_per_r
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -389,7 +389,7 @@ mod tests {
     use crate::effects::{Amounts, LOOKS};
     use crate::video::Color;
 
-    fn gpu() -> RenderState {
+    pub fn gpu() -> RenderState {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()

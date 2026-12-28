@@ -44,6 +44,10 @@ _Avoid_: Hole, slot, cutout
 One of nine spots where the user can put the Camera with one click: the corners, the edges and the middle. The user can also drag the Camera to any other spot, which is then not a Place.
 _Avoid_: Position, anchor
 
+**Sticker**:
+A picture the user puts on top of everything else in the Viewer, such as a logo or a drawing. The user decides where it goes and how large it is. The app's menu simply calls it a picture, because the user does too.
+_Avoid_: Overlay, image, source, widget
+
 **Share**:
 Showing the Viewer to other people in a Discord call. It is not recording and not a public broadcast.
 _Avoid_: Stream, broadcast, go live
