@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::{Card, SavedCard};
 use crate::effects::Effects;
+use crate::exhibit::Exhibit;
 use crate::gpu::{Screen, Sheet};
 use crate::layout::Shape;
 use crate::spout::{self, Frame, Receiver, VTUBE_STUDIO};
@@ -67,7 +68,7 @@ impl Camera {
     ) -> Self {
         let source = match &choice {
             CameraChoice::Webcam(card) => Source::Webcam {
-                video: Video::start(Some(card.clone()), None, wake),
+                video: Video::start(Exhibit::Card, Some(card.clone()), None, wake),
                 screen: Box::new(Screen::new(device)),
             },
             CameraChoice::Spout(sender) => Source::Spout {

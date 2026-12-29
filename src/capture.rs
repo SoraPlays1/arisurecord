@@ -1,4 +1,4 @@
-//! Takes pictures of a whole screen or of one window, for clips.
+//! Takes pictures of a whole screen or of one window.
 //!
 //! Windows sends a picture whenever something changes. The graphics card then fits it into the
 //! video's size and turns it into NV12, which is what video encoders want.
@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -59,6 +60,8 @@ pub enum Subject {
 /// A window of another program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
+    /// Not saved, because Windows may give this number to another window next time.
+    #[serde(skip)]
     pub handle: isize,
     pub title: String,
 }
@@ -201,9 +204,20 @@ fn process(window: HWND) -> u32 {
     id
 }
 
+/// The name Windows gives the screen that most of this app's own window is on.
+pub fn screen_of(window: isize) -> Option<String> {
+    let screen = unsafe { MonitorFromWindow(HWND(window as *mut _), MONITOR_DEFAULTTONEAREST) };
+    screens().into_iter().find(|there| there.handle == screen.0 as isize).map(|there| there.device)
+}
+
 impl Window {
     fn hwnd(&self) -> HWND {
         HWND(self.handle as *mut _)
+    }
+
+    /// Windows does not draw minimised windows, so there is nothing to capture.
+    pub fn is_minimised(&self) -> bool {
+        unsafe { IsIconic(self.hwnd()).as_bool() }
     }
 
     /// The number of the process that the window belongs to.
@@ -268,6 +282,15 @@ impl Pool {
     }
 }
 
+/// What to do when a window changes its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// A video keeps the shape it began with, so the picture gets black edges.
+    Kept,
+    /// The pictures get the new shape.
+    Followed,
+}
+
 /// How a capture ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
@@ -280,6 +303,7 @@ pub enum End {
 pub fn run(
     subject: &Subject,
     pool: &Arc<Pool>,
+    shape: Shape,
     quit: &AtomicBool,
     mut deliver: impl FnMut(Frame),
 ) -> Result<End> {
@@ -347,8 +371,10 @@ pub fn run(
             continue;
         }
         let input = (shown.Width as u32, shown.Height as u32);
-        // The video keeps the shape it began with, so a window that changes gets black edges.
-        let output = fitter.as_ref().map_or_else(|| video_size(input), |fitter| fitter.output);
+        let output = match &fitter {
+            Some(fitter) if shape == Shape::Kept => fitter.output,
+            _ => video_size(input),
+        };
         if fitter.as_ref().is_none_or(|fitter| fitter.input != input) {
             fitter = Some(Fitter::new(&card, input, output)?);
         }
@@ -635,7 +661,7 @@ mod tests {
         let (pool, quit) = (Arc::new(Pool::default()), AtomicBool::new(false));
         let began = clock::now();
         let mut pictures = 0;
-        let end = run(&subject, &pool, &quit, |frame| {
+        let end = run(&subject, &pool, Shape::Kept, &quit, |frame| {
             assert_eq!(frame.size, (640, 360));
             assert_eq!(frame.data.len(), crate::encoder::nv12_length(640, 360));
             // Windows may give the time at which the picture is about to be shown.

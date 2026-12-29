@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gpu::Sheet;
 use crate::layout::{Dragged, STICKS, Scene, Shape, part, stick};
-use crate::library::{Event, Library, multiply_alpha, read_picture};
+use crate::picture_folder::{Event, PictureFolder, multiply_alpha, read_picture};
 
 /// A picture and where it goes, as it is remembered between runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,6 +85,19 @@ const FAINT: u8 = 24;
 /// Larger pictures would only take up memory.
 const LARGEST: u32 = 4096;
 
+/// The picture in several sizes, each half as large as the one before, and ready to be drawn. A small
+/// one looks much better than a large one that is shrunk while drawing.
+pub fn in_sizes(mut picture: RgbaImage) -> Vec<RgbaImage> {
+    multiply_alpha(&mut picture);
+    let mut sizes = vec![picture];
+    while let Some(last) = sizes.last().filter(|last| last.width().max(last.height()) > 32) {
+        let (width, height) = (last.width() / 2, last.height() / 2);
+        sizes.push(imageops::thumbnail(last, width.max(1), height.max(1)));
+    }
+    sizes.retain(|picture| picture.width().max(picture.height()) <= LARGEST);
+    sizes
+}
+
 /// A picture that was read from its file.
 pub struct Art {
     pub shape: Shape,
@@ -94,8 +107,6 @@ pub struct Art {
     rows: u32,
     /// Whether it is as large as a screen and partly see-through, like a frame or a banner.
     made_for_screen: bool,
-    /// The picture in several sizes, each half as large as the one before. A small one looks much
-    /// better than a large one that is shrunk while drawing.
     sizes: Vec<RgbaImage>,
 }
 
@@ -104,7 +115,7 @@ impl Art {
         read_picture(path).map(Self::new)
     }
 
-    pub fn new(mut picture: RgbaImage) -> Self {
+    pub fn new(picture: RgbaImage) -> Self {
         let (width, height) = picture.dimensions();
         let (columns, rows) = (width.min(CELLS), height.min(CELLS));
         let mut filled = vec![false; (columns * rows) as usize];
@@ -131,13 +142,7 @@ impl Art {
         let like_a_screen = (size.x / size.y / (16.0 / 9.0) - 1.0).abs() < 0.03;
         let made_for_screen = width >= 1280 && like_a_screen && empty > width * height / 10;
 
-        multiply_alpha(&mut picture);
-        let mut sizes = vec![picture];
-        while let Some(last) = sizes.last().filter(|last| last.width().max(last.height()) > 32) {
-            let (width, height) = (last.width() / 2, last.height() / 2);
-            sizes.push(imageops::thumbnail(last, width.max(1), height.max(1)));
-        }
-        sizes.retain(|picture| picture.width().max(picture.height()) <= LARGEST);
+        let sizes = in_sizes(picture);
         let shape = Shape { size, visible };
         Self { shape, filled, columns, rows, made_for_screen, sizes }
     }
@@ -178,7 +183,7 @@ impl Art {
 
 /// The stickers' pictures: the files people have added, and the shown ones on the graphics card.
 pub struct Album {
-    library: Library<Art>,
+    library: PictureFolder<Art>,
     loaded: HashMap<PathBuf, Loaded>,
     /// Why the last picture could not be added or deleted.
     failed: Option<String>,
@@ -195,7 +200,7 @@ struct Loaded {
 
 impl Album {
     pub fn new(folder: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let library = Library::new(folder, "Choose a picture", Art::load, wake);
+        let library = PictureFolder::new(folder, "Choose a picture", Art::load, wake);
         Self { library, loaded: HashMap::new(), failed: None }
     }
 
@@ -412,7 +417,7 @@ mod tests {
     /// Runs with the real graphics card and a real folder.
     #[test]
     fn album_loads_what_is_shown() {
-        let folder = std::env::temp_dir().join(format!("arisuviewer-album-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("arisurecord-album-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         RgbaImage::from_pixel(400, 200, Rgba([9; 4])).save(folder.join("Logo.png")).unwrap();
         fs::write(folder.join("Broken.png"), b"not a picture").unwrap();

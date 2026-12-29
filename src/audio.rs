@@ -34,6 +34,11 @@ pub const RATE: u32 = 48_000;
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// Asked of Windows in 100 ns units: 20 ms, about the least that shared devices allow.
 const DEVICE_BUFFER: i64 = 200_000;
+/// An input that is open sends something all the time, even if it is only silence. After this long
+/// without anything, it has hung and is opened again. If that does not help, the next tries come
+/// later and later, because opening them all the time is hard on some cards.
+const PATIENCE: [Duration; 3] =
+    [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(60)];
 /// A Windows volume below this, out of 1, cannot be heard.
 const SILENT: f32 = 0.01;
 
@@ -46,6 +51,9 @@ pub struct Status {
     pub output: Option<String>,
     /// The input is muted, or turned all the way down, in the Windows sound settings.
     pub input_muted: bool,
+    /// The input is open, but sends nothing at all, not even silence. Some cards get into this
+    /// state while their picture goes on.
+    pub input_hung: bool,
 }
 
 /// Numbers for checking that sound is healthy.
@@ -59,7 +67,7 @@ pub struct Health {
 }
 
 struct Wanted {
-    choice: SoundChoice,
+    choice: Option<SoundChoice>,
     card: Option<Card>,
 }
 
@@ -92,7 +100,7 @@ pub struct Audio {
 impl Audio {
     /// `wake` is called whenever the status changes.
     pub fn start(
-        choice: SoundChoice,
+        choice: Option<SoundChoice>,
         volume: f32,
         muted: bool,
         wake: impl Fn() + Send + Sync + 'static,
@@ -119,6 +127,8 @@ impl Audio {
             buffer: SyncBuffer::new(RATE),
             scratch: Vec::new(),
             gain: Gain::default(),
+            arrived: Instant::now(),
+            hung: 0,
         };
         let thread = std::thread::Builder::new()
             .name("audio".into())
@@ -127,8 +137,8 @@ impl Audio {
         Ok(Self { shared, nudge, thread: Some(thread) })
     }
 
-    /// Chooses the input. `card` is the card on screen, whose own sound is used for `Auto`.
-    pub fn play(&self, choice: SoundChoice, card: Option<Card>) {
+    /// Chooses the input, or none. `card` is the card on screen, whose own sound is used for `Auto`.
+    pub fn play(&self, choice: Option<SoundChoice>, card: Option<Card>) {
         *self.shared.wanted.lock().unwrap() = Wanted { choice, card };
         self.shared.wanted_changed.store(true, Ordering::Release);
         self.nudge.set();
@@ -184,6 +194,10 @@ struct Engine {
     buffer: SyncBuffer,
     scratch: Vec<f32>,
     gain: Gain,
+    /// When something last came from the input, or when it was opened.
+    arrived: Instant,
+    /// How often the input was opened again since something came from it.
+    hung: usize,
 }
 
 /// Current loudness, which glides towards the wanted one to avoid clicks.
@@ -216,6 +230,7 @@ impl Engine {
         while !self.shared.quit.load(Ordering::Acquire) {
             if self.shared.wanted_changed.swap(false, Ordering::AcqRel) {
                 input = None;
+                self.hung = 0;
                 check_at = Instant::now();
             }
             if self.shared.unmute_input.swap(false, Ordering::AcqRel) {
@@ -248,16 +263,22 @@ impl Engine {
         }
     }
 
-    fn check_input(&self, devices: &IMMDeviceEnumerator, input: &mut Option<Input>) {
-        // Listing devices is slow enough to interrupt sound, so only do it when there is none.
+    fn check_input(&mut self, devices: &IMMDeviceEnumerator, input: &mut Option<Input>) {
         if input.is_some() {
-            return;
+            // Listing devices is slow enough to interrupt sound, so only do it when there is none.
+            if self.arrived.elapsed() < PATIENCE[self.hung.min(PATIENCE.len() - 1)] {
+                return;
+            }
+            self.hung += 1;
+            *input = None;
         }
         let sounds = devices::list_sounds().unwrap_or_default();
         let wanted = self.shared.wanted.lock().unwrap();
-        let sound = devices::find_sound(&wanted.choice, wanted.card.as_ref(), &sounds).cloned();
+        let find = |choice| devices::find_sound(choice, wanted.card.as_ref(), &sounds).cloned();
+        let sound = wanted.choice.as_ref().and_then(find);
         drop(wanted);
         *input = sound.and_then(|sound| Input::open(devices, sound).ok());
+        self.arrived = Instant::now();
     }
 
     fn check_output(&mut self, devices: &IMMDeviceEnumerator, output: &mut Option<Output>) {
@@ -280,6 +301,7 @@ impl Engine {
                 input: input.as_ref().map(|i| i.sound.clone()),
                 output: output.as_ref().map(|o| o.name.clone()),
                 input_muted: input.as_ref().is_some_and(Input::is_muted),
+                input_hung: input.is_some() && self.hung > 0,
             };
             let changed = *status != new;
             *status = new;
@@ -295,6 +317,8 @@ impl Engine {
         let mut peak = f32::from_bits(self.shared.peak.load(Ordering::Relaxed));
         let mut listener = self.shared.listener.lock().unwrap();
         let result = receive(&input.capture, &mut self.scratch, |time, sound| {
+            self.arrived = Instant::now();
+            self.hung = 0;
             peak = sound.iter().fold(peak, |peak, s| peak.max(s.abs()));
             self.buffer.push(sound);
             if let Some(listener) = listener.as_mut() {
@@ -403,6 +427,11 @@ impl Stream {
 
     /// `flags` are added to the usual ones.
     pub fn new(client: IAudioClient, flags: u32) -> Result<Self> {
+        Self::with_line(client, flags, DEVICE_BUFFER)
+    }
+
+    /// The same, with room for so much sound to wait in line.
+    pub fn with_line(client: IAudioClient, flags: u32, line: i64) -> Result<Self> {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
             nChannels: 2,
@@ -419,7 +448,7 @@ impl Stream {
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                     | flags,
-                DEVICE_BUFFER,
+                line,
                 0,
                 &format,
                 None,

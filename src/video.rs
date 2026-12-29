@@ -1,9 +1,11 @@
-//! Reads the picture from the card and keeps trying when it goes away.
+//! Reads the picture from the card and keeps trying when it goes away. In place of the card it can
+//! also show a screen or a window of another program.
 //!
 //! One control thread opens, watches and reopens the card. Windows delivers each picture to a
-//! callback on its own thread, which copies it and wakes the window.
+//! callback on its own thread, which copies it and wakes the window. A screen or a window has a
+//! thread that captures it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +17,9 @@ use windows::Win32::System::Power::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, Interface, Ref, Result, implement};
 
+use crate::capture::{self, End, Frame, Pool, Shape, Subject};
 use crate::devices::{self, Card, SavedCard, Sound};
+use crate::exhibit::Exhibit;
 use crate::modes::{Mode, PixelFormat, best_mode};
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -72,6 +76,10 @@ pub enum Problem {
     NotAllowed,
     /// The card is open but sends nothing.
     NoPicture,
+    /// The window or the screen to show is not there.
+    Gone,
+    /// The window to show is minimised.
+    Minimised,
     Other(HRESULT),
 }
 
@@ -109,6 +117,8 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct Status {
     pub phase: Phase,
+    /// The screen or the window that is captured in place of the card, as it was found.
+    pub captured: Option<Subject>,
     /// The card in use, or the last one that was.
     pub card: Option<Card>,
     pub cards: Vec<Card>,
@@ -118,9 +128,20 @@ pub struct Status {
 }
 
 enum Message {
-    Use { card: Option<SavedCard>, mode: Option<Mode> },
+    Use {
+        card: Option<SavedCard>,
+        mode: Option<Mode>,
+    },
+    Show(Exhibit),
     RefreshDevices,
-    Failed { session: u64, code: HRESULT },
+    Failed {
+        session: u64,
+        code: HRESULT,
+    },
+    /// The window or the screen that was captured is gone.
+    Gone {
+        session: u64,
+    },
     Quit,
 }
 
@@ -144,6 +165,7 @@ impl Video {
     /// Starts showing `card`, or whichever device is clearly a capture card if none is given.
     /// `wake` is called whenever there is a new picture or a status change.
     pub fn start(
+        exhibit: Exhibit,
         card: Option<SavedCard>,
         mode: Option<Mode>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -151,6 +173,7 @@ impl Video {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
                 phase: Phase::Opening,
+                captured: None,
                 card: None,
                 cards: Vec::new(),
                 sounds: Vec::new(),
@@ -170,9 +193,11 @@ impl Video {
                 let control = Control {
                     shared: for_thread,
                     messages: to_self,
+                    exhibit,
                     want_card: card,
                     want_mode: mode,
                     session: None,
+                    capture: None,
                     sessions: 0,
                     retry_at: Instant::now(),
                 };
@@ -184,6 +209,11 @@ impl Video {
 
     pub fn use_card(&self, card: Option<SavedCard>, mode: Option<Mode>) {
         let _ = self.messages.send(Message::Use { card, mode });
+    }
+
+    /// Shows something else. The card is left alone for as long as it is not shown.
+    pub fn show(&self, exhibit: Exhibit) {
+        let _ = self.messages.send(Message::Show(exhibit));
     }
 
     /// Looks for devices that were plugged in or removed.
@@ -228,6 +258,16 @@ impl Shared {
         }
     }
 
+    /// Hands a picture to the window, in place of one that it has not taken yet.
+    fn deliver(&self, picture: Picture) {
+        let missed = self.latest.lock().unwrap().replace(picture);
+        if let Some(missed) = missed {
+            self.recycle(missed.data);
+        }
+        self.pictures.fetch_add(1, Ordering::Relaxed);
+        (self.wake)();
+    }
+
     fn update(&self, change: impl FnOnce(&mut Status)) {
         change(&mut self.status.lock().unwrap());
         (self.wake)();
@@ -237,9 +277,11 @@ impl Shared {
 struct Control {
     shared: Arc<Shared>,
     messages: Sender<Message>,
+    exhibit: Exhibit,
     want_card: Option<SavedCard>,
     want_mode: Option<Mode>,
     session: Option<Session>,
+    capture: Option<Capture>,
     sessions: u64,
     retry_at: Instant,
 }
@@ -259,14 +301,27 @@ impl Control {
                 Ok(Message::Use { card, mode }) => {
                     self.want_card = card;
                     self.want_mode = mode;
-                    self.close();
-                    self.retry_at = Instant::now();
-                    self.set_phase(Phase::Opening);
+                    if self.exhibit == Exhibit::Card {
+                        self.start_afresh();
+                    }
+                }
+                Ok(Message::Show(exhibit)) => {
+                    self.exhibit = exhibit;
+                    self.start_afresh();
+                }
+                Ok(Message::Gone { session }) => {
+                    if self.capture.as_ref().is_some_and(|capture| capture.id == session) {
+                        self.fail(Problem::Gone);
+                    }
                 }
                 Ok(Message::RefreshDevices) => self.refresh_devices(),
                 Ok(Message::Failed { session, code }) => {
-                    if self.session.as_ref().is_some_and(|s| s.id == session) {
+                    let of_card = self.session.as_ref().map(|s| s.id);
+                    let of_capture = self.capture.as_ref().map(|capture| capture.id);
+                    if of_card == Some(session) {
                         self.fail(Problem::from_error(code));
+                    } else if of_capture == Some(session) {
+                        self.fail(Problem::Other(code));
                     }
                 }
                 Ok(Message::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -274,6 +329,8 @@ impl Control {
             }
             if self.session.is_some() {
                 self.watch();
+            } else if self.capture.is_some() {
+                self.watch_capture();
             } else if Instant::now() >= self.retry_at {
                 self.try_open();
             }
@@ -282,6 +339,13 @@ impl Control {
         unsafe {
             let _ = MFShutdown();
         }
+    }
+
+    fn start_afresh(&mut self) {
+        self.close();
+        self.retry_at = Instant::now();
+        self.shared.update(|status| (status.mode, status.captured) = (None, None));
+        self.set_phase(Phase::Opening);
     }
 
     fn set_phase(&self, phase: Phase) {
@@ -308,6 +372,10 @@ impl Control {
     fn try_open(&mut self) {
         self.retry_at = Instant::now() + RETRY_EVERY;
         self.refresh_devices();
+        if self.exhibit != Exhibit::Card {
+            self.try_capture();
+            return;
+        }
         let status = self.shared.status.lock().unwrap();
         let card = match &self.want_card {
             Some(saved) => devices::find_saved(saved, &status.cards),
@@ -345,6 +413,35 @@ impl Control {
         }
     }
 
+    /// Captures the window or the screen to show, if it is there.
+    fn try_capture(&mut self) {
+        let Some(subject) = self.exhibit.find() else {
+            self.shared.update(|status| (status.mode, status.captured) = (None, None));
+            self.set_phase(Phase::Trouble(Problem::Gone));
+            return;
+        };
+        self.sessions += 1;
+        let events = Events {
+            id: self.sessions,
+            shared: self.shared.clone(),
+            messages: self.messages.clone(),
+        };
+        self.shared.update(|status| status.captured = Some(subject.clone()));
+        self.capture = Some(Capture::start(subject, events));
+    }
+
+    /// A screen on which nothing moves sends no pictures, and that is fine.
+    fn watch_capture(&mut self) {
+        let Some(capture) = &self.capture else { return };
+        let minimised =
+            matches!(&capture.subject, Subject::Window(window) if window.is_minimised());
+        if minimised {
+            self.set_phase(Phase::Trouble(Problem::Minimised));
+        } else if self.shared.pictures.load(Ordering::Relaxed) != capture.seen {
+            self.set_phase(Phase::Live);
+        }
+    }
+
     /// Notices when pictures start, and when they stop without an error.
     fn watch(&mut self) {
         let Some(session) = &mut self.session else { return };
@@ -370,6 +467,9 @@ impl Control {
         if let Some(session) = self.session.take() {
             session.close();
         }
+        if let Some(capture) = self.capture.take() {
+            capture.close();
+        }
         self.shared.latest.lock().unwrap().take();
     }
 }
@@ -380,6 +480,71 @@ fn keep_screen_on(on: bool) {
         if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
     unsafe {
         SetThreadExecutionState(state);
+    }
+}
+
+/// A screen or a window that is being captured.
+struct Capture {
+    id: u64,
+    subject: Subject,
+    /// How many pictures there were before.
+    seen: u64,
+    quit: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Capture {
+    fn start(subject: Subject, events: Events) -> Self {
+        let (id, quit) = (events.id, Arc::new(AtomicBool::new(false)));
+        let seen = events.shared.pictures.load(Ordering::Relaxed);
+        let (of, stop) = (subject.clone(), quit.clone());
+        let thread = std::thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || {
+                let (pool, mut size) = (Arc::new(Pool::default()), None);
+                let deliver = |frame: Frame| {
+                    if size != Some(frame.size) {
+                        size = Some(frame.size);
+                        events
+                            .shared
+                            .update(|status| status.mode = Some(captured_mode(frame.size)));
+                    }
+                    events.shared.deliver(captured_picture(frame, &events.shared));
+                };
+                match capture::run(&of, &pool, Shape::Followed, &stop, deliver) {
+                    Ok(End::Asked) => {}
+                    Ok(End::Gone) => {
+                        let _ = events.messages.send(Message::Gone { session: id });
+                    }
+                    Err(error) => events.fail(error.code()),
+                }
+            })
+            .expect("Windows could not start a thread");
+        Self { id, subject, seen, quit, thread }
+    }
+
+    fn close(self) {
+        self.quit.store(true, Ordering::Release);
+        let _ = self.thread.join();
+    }
+}
+
+/// How captured pictures are described to the person.
+fn captured_mode((width, height): (u32, u32)) -> Mode {
+    Mode { width, height, fps_num: 60, fps_den: 1, format: PixelFormat::Nv12 }
+}
+
+fn captured_picture(mut frame: Frame, shared: &Shared) -> Picture {
+    // The frame takes used memory home in exchange for its own.
+    let mut data = shared.spare.lock().unwrap().pop().unwrap_or_default();
+    std::mem::swap(&mut data, &mut frame.data);
+    Picture {
+        width: frame.size.0,
+        height: frame.size.1,
+        layout: Layout::Nv12,
+        color: Color { bt709: true, full_range: false },
+        data,
+        arrived: Instant::now(),
     }
 }
 
@@ -671,12 +836,7 @@ impl Callback {
             data,
             arrived,
         };
-        let missed = shared.latest.lock().unwrap().replace(picture);
-        if let Some(missed) = missed {
-            shared.recycle(missed.data);
-        }
-        shared.pictures.fetch_add(1, Ordering::Relaxed);
-        (shared.wake)();
+        shared.deliver(picture);
         Ok(())
     }
 }
@@ -727,6 +887,29 @@ mod tests {
     fn format(layout: Layout, width: usize, height: usize, stride: usize) -> Format {
         let color = Color { bt709: true, full_range: false };
         Format { width, height, stride, layout, color }
+    }
+
+    #[test]
+    fn a_screen_can_be_shown_in_place_of_the_card() {
+        let main = capture::screens().remove(0);
+        let video = Video::start(Exhibit::Screen(main.device.clone()), None, None, || ());
+        let wait_for = |phase: Phase| {
+            let since = Instant::now();
+            while video.status().phase != phase {
+                let status = video.status();
+                assert!(since.elapsed() < Duration::from_secs(5), "{status:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(Phase::Live);
+        let status = video.status();
+        assert_eq!(status.captured, Some(Subject::Screen(main.device)));
+        let (picture, mode) = (video.take_picture().unwrap(), status.mode.unwrap());
+        assert_eq!((picture.width, picture.height), (mode.width, mode.height));
+        assert_eq!(picture.data.len() as u32, picture.width * picture.height * 3 / 2);
+        video.show(Exhibit::Screen("gone".into()));
+        wait_for(Phase::Trouble(Problem::Gone));
+        assert!(video.take_picture().is_none(), "nothing of the last one stays");
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! Arisuviewer: shows a capture card's picture and sound on this PC.
+//! Arisurecord: shows a capture card's picture and sound on this PC.
 
 pub mod app;
 pub mod audio;
 pub mod camera;
+pub mod canvas;
 pub mod capture;
 pub mod clip_file;
 pub mod clip_menu;
@@ -10,26 +11,44 @@ pub mod clip_view;
 pub mod clips;
 pub mod clock;
 pub mod devices;
+pub mod edit;
+pub mod editor;
 pub mod effects;
 pub mod encoder;
+pub mod exhibit;
+pub mod export;
+pub mod extras;
+pub mod files;
+pub mod footage;
 pub mod gpu;
 pub mod hotkeys;
+pub mod keys;
 pub mod layout;
 pub mod layout_menu;
-pub mod library;
+pub mod library_page;
 pub mod microphone;
 pub mod mixer;
+pub mod mkv;
 pub mod modes;
 pub mod mouse;
+pub mod old_name;
 pub mod pc_sound;
+pub mod picture_folder;
+pub mod player;
+pub mod programs;
 pub mod recorder;
+pub mod reel;
+pub mod settings_page;
+pub mod shelf;
 pub mod spout;
 pub mod stickers;
 pub mod sync_buffer;
 pub mod theme;
+pub mod thumbnails;
 pub mod track;
 pub mod update;
 pub mod video;
+pub mod voices;
 
 /// Also the name of the folder Windows keeps the settings in.
-pub const NAME: &str = "Arisuviewer";
+pub const NAME: &str = "Arisurecord";

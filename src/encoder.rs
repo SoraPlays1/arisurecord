@@ -4,24 +4,22 @@
 //! card it sits on, and costs little next to the encoding.
 
 use std::mem::ManuallyDrop;
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, Result};
 
+use crate::clips::Style;
 use crate::clock::SECOND;
 
-/// The most pictures in a second of video.
-pub const FPS: u32 = 60;
-/// Bits for each pixel. It keeps fast games clean without making files huge.
-const QUALITY: f64 = 0.12;
-/// A clip can only begin at a picture that needs no earlier one, so there is one this often.
-const KEY_EVERY: u32 = FPS;
 /// An encoder that does nothing for this long is broken.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// NVIDIA's encoder says that it has finished while it is still tidying up on another thread. Closing
+/// it right then crashes the app every now and then. Tidying up takes a few milliseconds.
+const REST: Duration = Duration::from_millis(500);
 
 /// One encoded picture.
 #[derive(Clone, Debug)]
@@ -71,20 +69,21 @@ struct Active {
     /// How many pictures the hardware is waiting for.
     wanted: u32,
     size: (u32, u32),
+    style: Style,
 }
 
 impl Encoder {
     /// Opens the best encoder. This can take half a second.
-    pub fn open(size: (u32, u32)) -> Result<Self> {
+    pub fn open(size: (u32, u32), style: Style) -> Result<Self> {
         let mut all = list(Kind::Hardware).unwrap_or_default();
         all.extend(list(Kind::Software)?);
-        Self::open_one_of(all, size)
+        Self::open_one_of(all, size, style)
     }
 
-    fn open_one_of(mut all: Vec<IMFActivate>, size: (u32, u32)) -> Result<Self> {
+    fn open_one_of(mut all: Vec<IMFActivate>, size: (u32, u32), style: Style) -> Result<Self> {
         let mut last = MF_E_TOPO_CODEC_NOT_FOUND.into();
         while !all.is_empty() {
-            match Active::prepare(&all.remove(0), size) {
+            match Active::prepare(&all.remove(0), size, style) {
                 Ok(active) => return Ok(Self { active, others: all, works: false }),
                 Err(error) => last = error,
             }
@@ -103,15 +102,20 @@ impl Encoder {
             // Some only fail now, for example when the driver allows no more recordings at once.
             Err(_) if !self.works && !self.others.is_empty() => {
                 let others = std::mem::take(&mut self.others);
-                *self = Self::open_one_of(others, self.active.size)?;
+                *self = Self::open_one_of(others, self.active.size, self.active.style)?;
                 self.encode(nv12, time, key)
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Returns what was still on its way.
-    pub fn finish(self) -> Result<Vec<Packet>> {
+    /// Returns what was still on its way. No more pictures can follow.
+    pub fn finish(mut self) -> Result<Vec<Packet>> {
+        self.drain()
+    }
+
+    /// The same for someone who still wants to know what this made.
+    pub fn drain(&mut self) -> Result<Vec<Packet>> {
         self.active.finish()
     }
 
@@ -122,7 +126,7 @@ impl Encoder {
 }
 
 impl Active {
-    fn prepare(found: &IMFActivate, size: (u32, u32)) -> Result<Self> {
+    fn prepare(found: &IMFActivate, size: (u32, u32), style: Style) -> Result<Self> {
         unsafe {
             let transform: IMFTransform = found.ActivateObject()?;
             let asynchronous = transform
@@ -134,7 +138,7 @@ impl Active {
                 })
                 .unwrap_or(false);
 
-            let bits = bitrate(size);
+            let bits = style.bitrate(size);
             if let Ok(codec) = transform.cast::<ICodecAPI>() {
                 // Not every encoder knows every one of these, and all of them work without.
                 let set = |name: &GUID, value: VARIANT| {
@@ -144,27 +148,30 @@ impl Active {
                 set(&CODECAPI_AVEncCommonRateControlMode, mode.into());
                 set(&CODECAPI_AVEncCommonMeanBitRate, bits.into());
                 set(&CODECAPI_AVEncCommonMaxBitRate, (bits + bits / 2).into());
-                set(&CODECAPI_AVEncMPVGOPSize, KEY_EVERY.into());
+                // A clip can only begin at a picture that needs no earlier one, so there is one
+                // in every second.
+                set(&CODECAPI_AVEncMPVGOPSize, style.fps.into());
                 // Pictures must come out in the order they went in.
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
                 set(&CODECAPI_AVLowLatencyMode, true.into());
             }
 
-            let output = picture_type(&MFVideoFormat_H264, size)?;
+            let output = picture_type(&MFVideoFormat_H264, size, style.fps)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             transform.SetOutputType(0, &output, 0)?;
-            transform.SetInputType(0, &picture_type(&MFVideoFormat_NV12, size)?, 0)?;
+            let input = picture_type(&MFVideoFormat_NV12, size, style.fps)?;
+            transform.SetInputType(0, &input, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let events = if asynchronous { Some(transform.cast()?) } else { None };
-            Ok(Self { transform, events, wanted: 0, size })
+            Ok(Self { transform, events, wanted: 0, size, style })
         }
     }
 
     fn encode(&mut self, nv12: &[u8], time: i64, key: bool) -> Result<Vec<Packet>> {
         let mut done = Vec::new();
-        let sample = sample(nv12, time, SECOND / i64::from(FPS))?;
+        let sample = sample(nv12, time, SECOND / i64::from(self.style.fps))?;
         if key && let Ok(codec) = self.transform.cast::<ICodecAPI>() {
             unsafe {
                 let _ = codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into());
@@ -192,7 +199,7 @@ impl Active {
         Ok(done)
     }
 
-    fn finish(mut self) -> Result<Vec<Packet>> {
+    fn finish(&mut self) -> Result<Vec<Packet>> {
         let mut done = Vec::new();
         unsafe {
             self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
@@ -290,11 +297,37 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
+        let old = Old(self.transform.clone());
+        if self.events.is_none() {
+            old.close();
+            return;
+        }
+        let media = MediaFoundation::start();
+        thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            sleep(REST);
+            old.close();
+            drop(media);
+        });
+    }
+}
+
+/// An encoder that is no longer needed.
+struct Old(IMFTransform);
+
+// SAFETY: encoders in hardware work on threads of their own, so they can be used from any thread
+// that has joined the multithreaded apartment.
+unsafe impl Send for Old {}
+
+impl Old {
+    fn close(self) {
         unsafe {
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.0.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.0.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             // Hardware encoders are only freed by this.
-            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+            if let Ok(shutdown) = self.0.cast::<IMFShutdown>() {
                 let _ = shutdown.Shutdown();
             }
         }
@@ -303,10 +336,6 @@ impl Drop for Active {
 
 pub fn nv12_length(width: u32, height: u32) -> usize {
     (width * height * 3 / 2) as usize
-}
-
-pub fn bitrate((width, height): (u32, u32)) -> u32 {
-    (f64::from(width * height * FPS) * QUALITY) as u32
 }
 
 fn list(kind: Kind) -> Result<Vec<IMFActivate>> {
@@ -333,14 +362,14 @@ fn list(kind: Kind) -> Result<Vec<IMFActivate>> {
     }
 }
 
-fn picture_type(format: &GUID, (width, height): (u32, u32)) -> Result<IMFMediaType> {
+fn picture_type(format: &GUID, (width, height): (u32, u32), fps: u32) -> Result<IMFMediaType> {
     let pair = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
     unsafe {
         let kind = MFCreateMediaType()?;
         kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         kind.SetGUID(&MF_MT_SUBTYPE, format)?;
         kind.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
-        kind.SetUINT64(&MF_MT_FRAME_RATE, pair(FPS, 1))?;
+        kind.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
         kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
         kind.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -369,7 +398,7 @@ pub fn sample(data: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
 }
 
 /// The parts of a picture that describe the whole video. They stand before its first slice.
-fn sequence_header(packet: &[u8]) -> Vec<u8> {
+pub fn sequence_header(packet: &[u8]) -> Vec<u8> {
     let starts: Vec<usize> =
         (0..packet.len().saturating_sub(3)).filter(|&i| packet[i..i + 3] == [0, 0, 1]).collect();
     let mut header = Vec::new();
@@ -420,7 +449,7 @@ pub mod tests {
         if found.is_empty() && kind == Kind::Hardware {
             return eprintln!("this PC has no hardware encoder");
         }
-        let mut encoder = Encoder::open_one_of(found, size).unwrap();
+        let mut encoder = Encoder::open_one_of(found, size, Style::default()).unwrap();
         let frame = SECOND / 60;
         let mut packets = Vec::new();
         for i in 0..150 {
@@ -451,8 +480,9 @@ pub mod tests {
         let _turn = turn();
         let _media = MediaFoundation::start().unwrap();
         let size = (640, 360);
-        let mut encoder = Encoder::open(size).unwrap();
-        encoder.active = Active::prepare(&list(Kind::Software).unwrap()[0], size).unwrap();
+        let mut encoder = Encoder::open(size, Style::default()).unwrap();
+        encoder.active =
+            Active::prepare(&list(Kind::Software).unwrap()[0], size, Style::default()).unwrap();
         unsafe { encoder.active.transform.SetInputType(0, None, 0).unwrap() };
         encoder.others = list(Kind::Software).unwrap();
         let mut packets = Vec::new();
@@ -463,6 +493,26 @@ pub mod tests {
         packets.extend(encoder.finish().unwrap());
         assert_eq!(packets.len(), 5);
         assert!(packets[0].key);
+    }
+
+    /// Opens and closes encoders for ten seconds. Only useful several times at once, because the
+    /// crash that this looks for needs a busy PC.
+    #[test]
+    #[ignore]
+    fn closing_never_crashes() {
+        let _media = MediaFoundation::start().unwrap();
+        let (start, size) = (Instant::now(), (640, 360));
+        let mut rounds = 0;
+        while start.elapsed() < Duration::from_secs(10) {
+            let mut encoder = Encoder::open(size, Style::default()).unwrap();
+            let data = picture(size.0, size.1, rounds);
+            for i in 0..60 {
+                encoder.encode(&data, i * SECOND / 60, false).unwrap();
+            }
+            encoder.finish().unwrap();
+            rounds += 1;
+        }
+        println!("{rounds} rounds");
     }
 
     #[test]

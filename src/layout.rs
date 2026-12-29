@@ -7,7 +7,7 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::CameraChoice;
-use crate::library::{multiply_alpha, read_picture};
+use crate::picture_folder::{multiply_alpha, read_picture};
 use crate::stickers::Sticker;
 
 /// A spot for the camera.

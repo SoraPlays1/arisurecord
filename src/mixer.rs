@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Button, Layout, Popup, PopupCloseBehavior, Rect, RichText, Sense, Slider, Stroke,
-    TextWrapMode, pos2, vec2,
+    TextWrapMode, UiBuilder, pos2, vec2,
 };
 
+use crate::devices::{Sound, SoundChoice};
 use crate::theme::{self, Icon, Suit};
 
 /// Where the hearts begin, in decibels below the loudest possible sound. People cannot hear much less.
@@ -124,7 +125,7 @@ pub fn strip(
 
         let button = ui
             .add(Button::new(Icon::Settings.text(ui.ctx())).min_size(size))
-            .on_hover_text("Choose the input");
+            .on_hover_text("Settings");
         Popup::from_toggle_button_response(&button)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -134,6 +135,43 @@ pub fn strip(
             .is_some()
     });
     (change, open.inner)
+}
+
+/// Puts `count` sounds side by side and below each other, as many as there is room for. The rest can
+/// be reached by scrolling.
+pub fn grid(ui: &mut egui::Ui, count: usize, mut show: impl FnMut(&mut egui::Ui, usize)) {
+    const GAP: f32 = 16.0;
+    const HEIGHT: f32 = 62.0;
+    const LEAST_WIDTH: f32 = 250.0;
+    const SCROLL_BAR: f32 = 10.0;
+    let room = ui.available_size();
+    let columns = (((room.x + GAP) / (LEAST_WIDTH + GAP)) as usize).clamp(1, count.max(1));
+    let height = count.div_ceil(columns) as f32 * HEIGHT;
+    let width = if height > room.y { room.x - SCROLL_BAR } else { room.x };
+    let size = vec2((width + GAP) / columns as f32 - GAP, HEIGHT);
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        for i in 0..count {
+            let (column, row) = ((i % columns) as f32, (i / columns) as f32);
+            let at = area.min + vec2(column * (size.x + GAP), row * HEIGHT);
+            let place = UiBuilder::new().max_rect(Rect::from_min_size(at, size)).id_salt(i);
+            ui.scope_builder(place, |ui| show(ui, i));
+        }
+    });
+}
+
+/// A list of sound inputs to choose from.
+pub fn inputs<'a>(
+    ui: &mut egui::Ui,
+    choice: &mut SoundChoice,
+    automatic: &str,
+    sounds: impl Iterator<Item = &'a Sound>,
+) {
+    ui.selectable_value(choice, SoundChoice::Auto, automatic);
+    for input in sounds {
+        let value = SoundChoice::Input { name: input.name.clone(), id: input.id.clone() };
+        ui.selectable_value(choice, value, &input.name);
+    }
 }
 
 /// A row of hearts that light up as it gets louder.

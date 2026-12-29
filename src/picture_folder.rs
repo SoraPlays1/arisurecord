@@ -3,25 +3,14 @@
 //! Pictures are copied there, so they keep working after the original is moved or deleted.
 //! Everything slow happens on other threads, because the game must not stutter.
 
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{fs, io, thread};
 
 use image::{DynamicImage, ImageDecoder, ImageResult, RgbaImage};
-use windows::Win32::Foundation::{E_ABORT, HWND};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree,
-};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NO_UI, FOFX_RECYCLEONDELETE, FileOpenDialog, FileOperation, IFileOpenDialog,
-    IFileOperation, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
-};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows::core::{HSTRING, w};
+
+use crate::files::{self, Kind, recycle};
 
 const KINDS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// Pictures larger than this in either direction do not fit in every graphics card.
@@ -40,7 +29,7 @@ pub enum Event<T> {
 /// Turns a file into what it is used as.
 type Load<T> = fn(&Path) -> ImageResult<T>;
 
-pub struct Library<T> {
+pub struct PictureFolder<T> {
     folder: PathBuf,
     /// The title of the window for choosing a picture.
     title: &'static str,
@@ -49,7 +38,7 @@ pub struct Library<T> {
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl<T: Send + 'static> Library<T> {
+impl<T: Send + 'static> PictureFolder<T> {
     pub fn new(
         folder: PathBuf,
         title: &'static str,
@@ -88,7 +77,7 @@ impl<T: Send + 'static> Library<T> {
         let owner = unsafe { GetForegroundWindow() }.0 as isize;
         let (folder, title, load) = (self.folder.clone(), self.title, self.load);
         self.run(move || {
-            let chosen = choose_file(HWND(owner as *mut _), title)?;
+            let chosen = files::choose(owner, title, Kind::Picture)?;
             // Checked first, so the folder only gets pictures that work.
             Some(match load(&chosen) {
                 Err(error) => Event::Failed(explain(error)),
@@ -118,8 +107,7 @@ impl<T: Send + 'static> Library<T> {
 
     /// Shows the folder in Explorer, where pictures can be renamed.
     pub fn show_folder(&self) {
-        let _ = fs::create_dir_all(&self.folder);
-        let _ = std::process::Command::new("explorer.exe").arg(&self.folder).spawn();
+        files::show_folder(&self.folder);
     }
 
     fn run(&self, work: impl FnOnce() -> Option<Event<T>> + Send + 'static) {
@@ -199,38 +187,6 @@ fn copy_into(folder: &Path, file: &Path) -> io::Result<PathBuf> {
     unreachable!("there is always a free number")
 }
 
-/// Puts a file in the Recycle Bin, from which it can be restored.
-fn recycle(file: &Path) -> windows::core::Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        // Without a Recycle Bin the last flag makes this fail, rather than lose the file for good.
-        work.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)?;
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
-        work.DeleteItem(&item, None)?;
-        work.PerformOperations()?;
-        if work.GetAnyOperationsAborted()?.as_bool() { Err(E_ABORT.into()) } else { Ok(()) }
-    }
-}
-
-/// Shows Windows' own dialog. Returns nothing if it was cancelled.
-fn choose_file(owner: HWND, title: &str) -> Option<PathBuf> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        let kinds =
-            COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp") };
-        dialog.SetFileTypes(&[kinds]).ok()?;
-        dialog.Show(Some(owner)).ok()?;
-        let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let chosen = OsString::from_wide(path.as_wide());
-        CoTaskMemFree(Some(path.0.cast()));
-        Some(chosen.into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -244,7 +200,7 @@ mod tests {
     impl Folder {
         fn new(name: &str) -> Self {
             let path =
-                std::env::temp_dir().join(format!("arisuviewer-{name}-{}", std::process::id()));
+                std::env::temp_dir().join(format!("arisurecord-{name}-{}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -272,7 +228,7 @@ mod tests {
         assert_eq!(copy_into(&library.0, &inside).unwrap(), Path::new("My layout (2).png"));
     }
 
-    fn next<T: Send + 'static>(library: &Library<T>) -> Event<T> {
+    fn next<T: Send + 'static>(library: &PictureFolder<T>) -> Event<T> {
         let start = Instant::now();
         loop {
             if let Some(event) = library.events().pop() {
@@ -286,7 +242,7 @@ mod tests {
     #[test]
     fn a_picture_that_is_gone_already_counts_as_deleted() {
         let folder = Folder::new("gone");
-        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
+        let library = PictureFolder::new(folder.0.clone(), "", Picture::load, || ());
         library.delete("gone.png".into());
         assert!(matches!(next(&library), Event::Deleted(name) if name == Path::new("gone.png")));
     }
@@ -295,18 +251,18 @@ mod tests {
     #[ignore = "leaves a file in the Recycle Bin"]
     fn deleted_pictures_go_to_the_recycle_bin() {
         let folder = Folder::new("recycle");
-        for name in ["Arisuviewer test 1.png", "Arisuviewer test 2.png"] {
+        for name in ["Arisurecord test 1.png", "Arisurecord test 2.png"] {
             fs::write(folder.0.join(name), b"test").unwrap();
         }
-        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
-        library.delete("Arisuviewer test 1.png".into());
+        let library = PictureFolder::new(folder.0.clone(), "", Picture::load, || ());
+        library.delete("Arisurecord test 1.png".into());
         assert!(matches!(next(&library), Event::Deleted(_)));
-        assert_eq!(library.names(), [PathBuf::from("Arisuviewer test 2.png")]);
+        assert_eq!(library.names(), [PathBuf::from("Arisurecord test 2.png")]);
         // One that is in use stays, and the reason is told.
-        let path = folder.0.join("Arisuviewer test 2.png");
+        let path = folder.0.join("Arisurecord test 2.png");
         use std::os::windows::fs::OpenOptionsExt;
         let in_use = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        library.delete("Arisuviewer test 2.png".into());
+        library.delete("Arisurecord test 2.png".into());
         let Event::Failed(problem) = next(&library) else { panic!("it was deleted") };
         println!("{problem}");
         drop(in_use);
@@ -324,7 +280,7 @@ mod tests {
         });
         frame.save(folder.0.join("Frame.png")).unwrap();
 
-        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
+        let library = PictureFolder::new(folder.0.clone(), "", Picture::load, || ());
         let names = library.names();
         assert_eq!(names, ["a.webp", "b.PNG", "Frame.png"].map(PathBuf::from));
 

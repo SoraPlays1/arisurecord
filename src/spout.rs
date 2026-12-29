@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn receives_see_through_pictures_and_survives_a_restart() {
-        let name = format!("ArisuviewerTest{}", std::process::id());
+        let name = format!("ArisurecordTest{}", std::process::id());
         let receiver = Receiver::start(name.clone(), || ());
         assert_eq!(receiver.phase(), Phase::Waiting);
         let picture = |pixel: [u8; 4], size: u32| {
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn nothing_new_means_no_new_picture() {
-        let name = format!("ArisuviewerStill{}", std::process::id());
+        let name = format!("ArisurecordStill{}", std::process::id());
         let sender = Sender::new(&name, 16, DXGI_FORMAT_B8G8R8A8_UNORM);
         sender.send([1, 2, 3, 4]);
         let receiver = Receiver::start(name, || ());

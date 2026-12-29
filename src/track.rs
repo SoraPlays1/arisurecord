@@ -4,7 +4,7 @@
 //! PC's clock never run at quite the same speed, and a PC that is silent sends nothing at all. A
 //! track turns that into one unbroken line of sound in which every moment has its place.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::audio::RATE;
 use crate::clock::SECOND;
@@ -91,31 +91,33 @@ impl Track {
     }
 }
 
-/// Everything a clip lets people hear: what it shows, with the person's voice on top.
+/// Everything a clip lets people hear: what it shows, with any number of voices on top.
 ///
-/// Both tracks count their frames from the same moment, so a number means the same time in both.
+/// All tracks count their frames from the same moment, so a number means the same time in each.
 #[derive(Default)]
 pub struct Mix {
     subject: Track,
-    voice: Track,
+    /// By the number that each voice has in the app.
+    voices: BTreeMap<u64, Track>,
 }
 
 impl Mix {
     /// Adds sound of what the clip shows.
     pub fn push(&mut self, time: i64, sound: &[f32]) {
-        self.begin(time);
         self.subject.push(time, sound);
     }
 
-    /// Adds what the microphone heard.
-    pub fn push_voice(&mut self, time: i64, sound: &[f32]) {
-        self.begin(time);
-        self.voice.push(time, sound);
+    /// Adds what one of the voices said.
+    pub fn push_voice(&mut self, voice: u64, time: i64, sound: &[f32]) {
+        let origin = Some(*self.subject.origin.get_or_insert(time));
+        // It begins right here. Before that it was silent, which needs no memory.
+        let first = self.subject.frame_at(time).unwrap_or_default();
+        let new = || Track { origin, first, ..Track::default() };
+        self.voices.entry(voice).or_insert_with(new).push(time, sound);
     }
 
-    fn begin(&mut self, time: i64) {
-        self.subject.origin.get_or_insert(time);
-        self.voice.origin.get_or_insert(time);
+    fn tracks(&mut self) -> impl Iterator<Item = &mut Track> {
+        std::iter::once(&mut self.subject).chain(self.voices.values_mut())
     }
 
     pub fn frame_at(&self, time: i64) -> Option<i64> {
@@ -124,28 +126,29 @@ impl Mix {
 
     /// The number of the first frame that is not complete yet.
     pub fn end(&self) -> i64 {
-        self.subject.end().min(self.voice.end())
+        self.voices.values().map(Track::end).fold(self.subject.end(), i64::min)
     }
 
     pub fn silent_until(&mut self, time: i64) {
-        self.begin(time);
-        self.subject.silent_until(time);
-        self.voice.silent_until(time);
+        self.tracks().for_each(|track| track.silent_until(time));
     }
 
     /// The frames from number `from` up to `to`, interleaved. Those that are not here are silent.
     pub fn read(&self, from: i64, to: i64) -> Vec<i16> {
         (from..to)
             .flat_map(|number| {
-                let (subject, voice) = (self.subject.frame(number), self.voice.frame(number));
-                [0, 1].map(|side| subject[side].saturating_add(voice[side]))
+                let mut sum = self.subject.frame(number).map(i32::from);
+                for voice in self.voices.values() {
+                    let frame = voice.frame(number);
+                    sum = [0, 1].map(|side| sum[side] + i32::from(frame[side]));
+                }
+                sum.map(|s| s.clamp(i16::MIN.into(), i16::MAX.into()) as i16)
             })
             .collect()
     }
 
     pub fn forget_before(&mut self, time: i64) {
-        self.subject.forget_before(time);
-        self.voice.forget_before(time);
+        self.tracks().for_each(|track| track.forget_before(time));
     }
 }
 
@@ -173,7 +176,7 @@ mod tests {
         for i in 0..100 {
             mix.push(i * 10 * MS, &piece(0.5));
             if i >= 30 {
-                mix.push_voice(i * 10 * MS + 3 * MS, &piece(if i < 60 { 0.25 } else { 0.9 }));
+                mix.push_voice(1, i * 10 * MS + 3 * MS, &piece(if i < 60 { 0.25 } else { 0.9 }));
             }
         }
         let heard = |ms: i64| mix.read(ms * 48, ms * 48 + 1)[0];
@@ -191,6 +194,28 @@ mod tests {
         assert_eq!(mix.read(1200 * 48, 1200 * 48 + 1), [16384; 2]);
         mix.forget_before(1000 * MS);
         assert_eq!(mix.read(1200 * 48, 1200 * 48 + 1), [16384; 2]);
+    }
+
+    #[test]
+    fn voices_can_come_and_go() {
+        let mut mix = Mix::default();
+        for i in 0..300 {
+            mix.push(i * 10 * MS, &piece(0.25));
+            // A friend talks in the second second, and someone else from the third one on.
+            if (100..200).contains(&i) {
+                mix.push_voice(7, i * 10 * MS, &piece(0.25));
+            }
+            if i >= 200 {
+                mix.push_voice(3, i * 10 * MS, &piece(-0.125));
+            }
+            mix.silent_until((i - 30) * 10 * MS);
+            mix.forget_before((i - 250) * 10 * MS);
+        }
+        let heard = |ms: i64| mix.read(ms * 48, ms * 48 + 1)[0];
+        assert_eq!([heard(900), heard(1100), heard(1900)], [8192, 16384, 16384]);
+        assert_eq!([heard(2100), heard(2900)], [8192 - 4096; 2]);
+        // The one who left holds nobody up for longer than it takes to be sure.
+        assert!(mix.end() >= 2650 * 48);
     }
 
     #[test]

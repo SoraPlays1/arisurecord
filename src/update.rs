@@ -19,8 +19,8 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Copies already in use look here, so this address and both file names must keep working.
-const RELEASES: &str = "https://github.com/SoraPlays1/arisuviewer/releases";
-const FILE: &str = "Arisuviewer.exe";
+const RELEASES: &str = "https://github.com/SoraPlays1/arisurecord/releases";
+const FILE: &str = "Arisurecord.exe";
 /// Describes the release it belongs to. `release.ps1` makes it.
 const DETAILS: &str = "update.json";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -130,7 +130,7 @@ fn agent(https_only: bool) -> Agent {
     Agent::config_builder()
         .https_only(https_only)
         .tls_config(tls)
-        .user_agent(concat!("Arisuviewer/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Arisurecord/", env!("CARGO_PKG_VERSION")))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(30)))
@@ -243,7 +243,7 @@ fn remove_leftovers(exe: &Path) {
     }
 }
 
-/// `Arisuviewer.exe` becomes `Arisuviewer.exe.old`, in the same folder.
+/// `Arisurecord.exe` becomes `Arisurecord.exe.old`, in the same folder.
 fn beside(exe: &Path, ending: &str) -> PathBuf {
     let mut path = exe.as_os_str().to_owned();
     path.push(".");
@@ -281,7 +281,7 @@ mod tests {
     impl Folder {
         fn new(name: &str) -> Self {
             let folder = std::env::temp_dir()
-                .join(format!("arisuviewer-test-{}-{name}", std::process::id()));
+                .join(format!("arisurecord-test-{}-{name}", std::process::id()));
             fs::create_dir_all(&folder).unwrap();
             fs::write(folder.join(FILE), b"the old version").unwrap();
             Self(folder)

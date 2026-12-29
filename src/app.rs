@@ -19,24 +19,31 @@ use crate::capture::{self, Subject};
 use crate::clip_menu::{self, clock_text};
 use crate::clip_view::ClipView;
 use crate::clips::{self, Clips};
-use crate::clock;
-use crate::devices::{Card, SavedCard, Sound, SoundChoice};
+use crate::clock::{self, Pace};
+use crate::devices::{Card, SavedCard, SoundChoice};
+use crate::edit::Edit;
 use crate::effects::{Amounts, Effects, LOOKS};
+use crate::exhibit::Exhibit;
+use crate::files;
 use crate::gpu::{Screen, Sheet};
-use crate::hotkeys::{Hotkeys, Pressed};
+use crate::hotkeys::Hotkeys;
+use crate::keys::{Action, Keys};
 use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange, fit, part};
 use crate::layout_menu::{self, Choices, Request};
-use crate::library::{Event, Library};
-use crate::microphone::{self, Microphone};
+use crate::library_page::{self, LibraryPage};
+use crate::microphone;
 use crate::mixer::{self, Level};
 use crate::modes::{Mode, menu_modes};
 use crate::mouse::{self, CORNERS, Hold};
+use crate::picture_folder::{Event, PictureFolder};
 use crate::recorder::{self, Feed, Recorder};
+use crate::settings_page::{self, SettingsPage, red};
 use crate::spout;
 use crate::stickers::Album;
 use crate::theme::{self, Icon, Suit};
 use crate::update::{self, Failure, Updater};
 use crate::video::{self, Phase, Problem, Video};
+use crate::voices::{self, Source, Voice, Voices};
 
 /// How long the controls stay after the mouse stops.
 const CONTROLS_STAY: f32 = 2.5;
@@ -60,6 +67,7 @@ const LIST_WINDOWS_EVERY: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    exhibit: Exhibit,
     /// The chosen card, or none to pick one automatically.
     card: Option<SavedCard>,
     /// The chosen mode, or none for the best one.
@@ -70,12 +78,36 @@ struct Settings {
     effects: Effects,
     layout: Layout,
     clips: Clips,
+    keys: Keys,
+    voices: Vec<Voice>,
+    /// Edited clips that were never saved.
+    unfinished: Vec<Edit>,
+    /// Only read, from version 0.9.0.
+    #[serde(skip_serializing)]
     microphone: microphone::Settings,
+}
+
+impl Settings {
+    /// Puts right what an older version or a person may have written.
+    fn loaded(mut self) -> Self {
+        self.volume = self.volume.clamp(0.0, 1.0);
+        self.clips = self.clips.loaded();
+        let old = std::mem::take(&mut self.microphone);
+        if old != microphone::Settings::default() {
+            let source = Source::Microphone(old.choice);
+            self.voices = vec![
+                Voice { source, on: old.on, volume: old.volume },
+                Voice { source: Source::Desktop, on: true, volume: 1.0 },
+            ];
+        }
+        self
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            exhibit: Exhibit::Card,
             card: None,
             mode: None,
             sound: SoundChoice::Auto,
@@ -84,6 +116,9 @@ impl Default for Settings {
             effects: Effects::default(),
             layout: Layout::default(),
             clips: Clips::default(),
+            keys: Keys::default(),
+            voices: Voice::usual(),
+            unfinished: Vec::new(),
             microphone: microphone::Settings::default(),
         }
     }
@@ -112,35 +147,40 @@ pub struct App {
     settings: Settings,
     video: Video,
     audio: Audio,
-    microphone: Microphone,
-    /// The clip session that gets what the microphone hears.
-    voice_goes_to: Option<u64>,
-    /// Whether the person is choosing a microphone, and would like to see that it works.
-    trying_microphone: bool,
-    microphone_problem: Option<microphone::Problem>,
-    /// How loud the game and the voice are.
-    levels: [Level; 2],
+    voices: Voices,
+    /// How loud the game is.
+    level: Level,
     screen: Screen,
     camera: Option<Camera>,
     /// What the mouse is moving.
     held: Option<Hold>,
-    library: Library<Picture>,
+    layouts: PictureFolder<Picture>,
     frame: LayoutPicture,
     album: Album,
     recorder: Recorder,
     /// Draws the viewer for clips while it is being recorded.
     clip_view: Option<ClipView>,
+    /// How often it is drawn while there is no card to say when.
+    clip_pace: Pace,
     /// Whether every picture counts even if the window is minimised.
     in_clips: Arc<AtomicBool>,
     /// What the Clips menu offers, and when that was looked up.
     clip_choices: Option<(Instant, clip_menu::Choices)>,
     /// The last thing that happened to a clip, and when.
     clip_news: Option<(Instant, ClipNews)>,
-    chosen_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// Folders the person has chosen: for clips, and for replays.
+    chosen_folders: [Arc<Mutex<Option<PathBuf>>>; 2],
     hotkeys: Hotkeys,
-    /// The card whose sound was last asked for.
+    settings_page: SettingsPage,
+    library_page: LibraryPage,
+    /// Whether the game cannot be heard, because the person wants that or because a clip plays.
+    silent: bool,
+    /// The card on screen, or the last one that was.
     sound_card: Option<Card>,
+    /// What was last asked to be played.
+    played: Option<(Option<SoundChoice>, Option<Card>)>,
     menu_open: bool,
+    controls_shown: bool,
     /// The card that is shown when there is only room for one.
     tab: usize,
     /// The last saved position and size that can be used again.
@@ -161,12 +201,9 @@ impl App {
         theme::apply(&cc.egui_ctx, handle(cc));
         let gpu = cc.wgpu_render_state.as_ref().ok_or("This PC has no DirectX 12 graphics")?;
 
-        let mut settings: Settings =
+        let settings: Settings =
             cc.storage.and_then(|s| eframe::get_value(s, SETTINGS)).unwrap_or_default();
-        settings.volume = settings.volume.clamp(0.0, 1.0);
-        settings.clips = settings.clips.loaded();
-        let loudest = microphone::Settings::LOUDEST;
-        settings.microphone.volume = settings.microphone.volume.clamp(0.0, loudest);
+        let settings = settings.loaded();
 
         let window = cc.storage.and_then(usable_window);
         if window.is_none() {
@@ -193,17 +230,19 @@ impl App {
         };
         Ok(Self {
             handle,
-            video: Video::start(settings.card.clone(), settings.mode, new_picture),
-            audio: Audio::start(settings.sound.clone(), settings.volume, settings.muted, wake())?,
-            microphone: Microphone::start(wake())?,
-            voice_goes_to: None,
-            trying_microphone: false,
-            microphone_problem: None,
-            levels: Default::default(),
+            video: Video::start(
+                settings.exhibit.clone(),
+                settings.card.clone(),
+                settings.mode,
+                new_picture,
+            ),
+            audio: Audio::start(None, settings.volume, settings.muted, wake())?,
+            voices: Voices::start(settings.voices.clone(), wake())?,
+            level: Level::default(),
             screen: Screen::new(&gpu.device),
             camera: None,
             held: None,
-            library: Library::new(
+            layouts: PictureFolder::new(
                 folder("layouts"),
                 "Choose a layout picture",
                 Picture::load,
@@ -216,11 +255,17 @@ impl App {
             in_clips,
             clip_choices: None,
             clip_news: None,
-            chosen_folder: Arc::default(),
+            chosen_folders: Default::default(),
             hotkeys: Hotkeys::start(wake()),
+            settings_page: SettingsPage::default(),
+            library_page: LibraryPage::new(settings.unfinished.clone(), wake()),
+            silent: settings.muted,
             settings,
             sound_card: None,
+            played: None,
+            clip_pace: Pace::default(),
             menu_open: false,
+            controls_shown: false,
             tab: 0,
             window,
             updater: Updater::start(exe, wake()),
@@ -230,34 +275,81 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let full = is_fullscreen(ctx);
-        let keys = [Key::F11, Key::Escape, Key::M, Key::E, Key::R, Key::C];
-        let [toggle, leave, mute, effects, record, save_last] =
-            // With Ctrl or Alt they mean something else.
-            ctx.input(|i| keys.map(|key| i.key_pressed(key) && !i.modifiers.any()));
-        if toggle || (leave && full && !ctx.any_popup_open()) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
-        }
-        if mute {
-            self.set_muted(!self.settings.muted);
-        }
-        if effects {
-            self.settings.effects.on = !self.settings.effects.on;
-        }
+        // The next key is the new one for something, so for now no key does anything.
+        let asking = self.settings_page.is_asking();
+        let anywhere = if asking { Vec::new() } else { self.settings.keys.anywhere() };
+        self.hotkeys.use_keys(anywhere);
         let mut pressed = self.hotkeys.pressed();
-        pressed.extend(record.then_some(Pressed::Record));
-        pressed.extend(save_last.then_some(Pressed::SaveLast));
-        for key in pressed {
-            match key {
-                Pressed::Record => self.toggle_recording(),
-                Pressed::SaveLast => self.save_last_moments(),
+        if !asking {
+            let editing = self.library_page.is_editing() && !self.settings_page.is_open;
+            pressed.extend(self.settings.keys.pressed(ctx, editing));
+            let leave = ctx.input(|i| i.key_pressed(Key::Escape) && !i.modifiers.any());
+            let free = !ctx.any_popup_open() && !self.settings_page.is_open;
+            if leave && free && !ctx.egui_wants_keyboard_input() {
+                if self.library_page.is_open() {
+                    self.library_page.back();
+                } else if is_fullscreen(ctx) {
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                }
+            }
+        }
+        for action in pressed {
+            self.act(ctx, action);
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Record => self.toggle_recording(),
+            Action::SaveReplay => self.save_replay(),
+            Action::ReplayBuffer => self.toggle_replay_buffer(),
+            Action::Mute => self.set_muted(!self.settings.muted),
+            Action::Effects => self.settings.effects.on = !self.settings.effects.on,
+            Action::FullScreen => {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(ctx)));
+            }
+            Action::Library => self.library_page.toggle(),
+            Action::Settings => self.settings_page.toggle(),
+            Action::Play | Action::Split | Action::Remove | Action::Undo | Action::Redo => {
+                self.library_page.act(action);
             }
         }
     }
 
     fn set_muted(&mut self, muted: bool) {
         self.settings.muted = muted;
-        self.audio.set_muted(muted);
+    }
+
+    /// Keeps the library going, whether it is open or not.
+    fn refresh_library(&mut self, ctx: &egui::Context, gpu: &RenderState) {
+        let recording = self.recorder.recording();
+        let volume = if self.settings.muted { 0.0 } else { self.settings.volume };
+        let clips = &self.settings.clips;
+        for news in self.library_page.refresh(ctx, gpu, clips, recording, volume) {
+            self.tell(match news {
+                library_page::News::Saved(path) => ClipNews::Saved(path),
+                library_page::News::Problem(problem) => ClipNews::Problem(problem),
+            });
+        }
+    }
+
+    /// The game is silent while a clip can be heard, but not in what is being recorded.
+    fn refresh_silence(&mut self) {
+        let silent = self.settings.muted || self.library_page.is_playing();
+        if self.silent != silent {
+            self.silent = silent;
+            self.audio.set_muted(silent);
+        }
+    }
+
+    fn show_library(&mut self, ui: &mut egui::Ui) {
+        let Settings { clips, keys, volume, muted, .. } = &mut self.settings;
+        let before = *volume;
+        let mut around = library_page::Around { clips, keys, volume, muted, window: self.handle };
+        self.library_page.show(ui, &mut around);
+        if self.settings.volume != before {
+            self.audio.set_volume(self.settings.volume);
+        }
     }
 
     /// The cards at the bottom of the window.
@@ -278,7 +370,7 @@ impl App {
         let mut tab = self.tab;
         let mut contents = |ui: &mut egui::Ui, i| match i {
             0 => self.picture_controls(ui, status),
-            1 => self.sound_controls(ui, status, sound),
+            1 => self.sound_controls(ui, area.width() >= ROOM_FOR_ALL, status, sound),
             _ => self.other_controls(ui),
         };
         if area.width() < ROOM_FOR_ALL {
@@ -320,31 +412,72 @@ impl App {
                 add(ui, width);
             });
         };
-        row(ui, "Capture card", &mut |ui, width| self.card_menu(ui, width, status));
-        row(ui, "Picture mode", &mut |ui, width| self.mode_menu(ui, width, status));
+        row(ui, "Show", &mut |ui, width| self.show_menu(ui, width, status));
+        row(ui, "Picture mode", &mut |ui, width| {
+            // Screens and windows have only the size they have.
+            ui.add_enabled_ui(self.settings.exhibit == Exhibit::Card, |ui| {
+                self.mode_menu(ui, width, status);
+            });
+        });
         ui.vertical_centered_justified(|ui| {
             self.layout_menu(ui, status);
             self.effects_menu(ui);
         });
     }
 
-    /// The sound of the game and of the person.
-    fn sound_controls(&mut self, ui: &mut egui::Ui, status: &video::Status, sound: &audio::Status) {
+    /// The sound of the game, the voices of clips, and a button for more of them.
+    fn sound_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        has_title: bool,
+        status: &video::Status,
+        sound: &audio::Status,
+    ) {
+        let voices = self.voices.count();
+        let game = sound.input.as_ref();
+        if has_title {
+            // Next to the title it stays in sight, however many sounds there are.
+            let place = theme::beside_title(ui.max_rect(), 112.0);
+            self.voices.add_button(ui, place, &status.sounds, game);
+        }
+        mixer::grid(ui, voices + usize::from(!has_title), |ui, i| match i {
+            0 if self.settings.exhibit == Exhibit::Card => self.game_sound(ui, status, sound),
+            _ if i == voices => {
+                let place =
+                    Align2::CENTER_CENTER.align_size_within_rect(vec2(130.0, 24.0), ui.max_rect());
+                self.voices.add_button(ui, place, &status.sounds, game);
+            }
+            // One less than before, if the person has just removed one.
+            _ if i < self.voices.count() => self.voices.strip(ui, i, &status.sounds, game),
+            _ => {}
+        });
+    }
+
+    fn game_sound(&mut self, ui: &mut egui::Ui, status: &video::Status, sound: &audio::Status) {
         let muted = self.settings.muted;
+        let problem = match sound {
+            audio::Status { input_hung: true, .. } => Some("Sends no sound. Plug it in again."),
+            audio::Status { input_muted: true, .. } => Some("Muted in Windows"),
+            _ => None,
+        };
         let strip = mixer::Strip {
             name: "Game",
             icon: Icon::Speaker,
             about: sound.input.as_ref().map_or("No sound input", |input| &input.name),
-            problem: sound.input_muted.then_some("Muted in Windows"),
+            problem,
             on: !muted,
-            switch: if muted { "Unmute (M)" } else { "Mute (M)" },
+            switch: &self
+                .settings
+                .keys
+                .with_hint(if muted { "Unmute" } else { "Mute" }, Action::Mute),
             volume: self.settings.volume,
             loudest: 1.0,
-            level: &self.levels[0],
+            level: &self.level,
         };
         let mut choice = self.settings.sound.clone();
         let (change, _) = mixer::strip(ui, &strip, |ui| {
-            inputs(ui, &mut choice, "Automatic (the card's own sound)", status.sounds.iter());
+            let automatic = "Automatic (the card's own sound)";
+            mixer::inputs(ui, &mut choice, automatic, status.sounds.iter());
         });
         match change {
             Some(mixer::Change::Switch) => self.set_muted(!muted),
@@ -355,81 +488,48 @@ impl App {
             }
             None => {}
         }
-        if choice != self.settings.sound {
-            self.settings.sound = choice.clone();
-            self.audio.play(choice, self.sound_card.clone());
-        }
-
-        ui.add_space(1.0);
-        let voice = self.microphone.status();
-        let mut settings = self.settings.microphone.clone();
-        let strip = mixer::Strip {
-            name: "Microphone",
-            icon: Icon::Microphone,
-            about: match &voice.input {
-                _ if !settings.on => "Not in your clips",
-                Some(input) => &input.name,
-                None => "Only listens while you make clips",
-            },
-            problem: voice.problem.map(microphone::Problem::text),
-            on: settings.on,
-            switch: if settings.on { "Leave it out of clips" } else { "Add it to clips" },
-            volume: settings.volume,
-            loudest: microphone::Settings::LOUDEST,
-            level: &self.levels[1],
-        };
-        let (change, open) = mixer::strip(ui, &strip, |ui| {
-            ui.set_max_width(330.0);
-            let automatic = "Automatic (the one Windows uses)";
-            // The game is in the clip already.
-            let game = sound.input.as_ref().map(|input| &input.id);
-            let voices = status.sounds.iter().filter(|input| Some(&input.id) != game);
-            inputs(ui, &mut settings.choice, automatic, voices);
-            ui.separator();
-            let help = match (settings.on, voice.problem) {
-                (true, Some(problem)) => problem.text(),
-                (true, None) => "Say something. The hearts light up when the right one is chosen.",
-                (false, _) => "Your microphone is switched off, so clips have no voice in them.",
-            };
-            layout_menu::note(ui, help, voice.problem.is_some());
-        });
-        self.trying_microphone = open;
-        match change {
-            Some(mixer::Change::Switch) => settings.on = !settings.on,
-            Some(mixer::Change::Volume(volume)) => {
-                settings.volume = volume;
-                settings.on = true;
-            }
-            None => {}
-        }
-        self.settings.microphone = settings;
+        self.settings.sound = choice;
     }
 
     /// The buttons that do something at once.
     fn other_controls(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered_justified(|ui| {
-            let recording = self.recorder.recording().is_some();
-            let text = if recording { "Stop Recording" } else { "Start Recording" };
-            let button = if recording {
-                let text = egui::RichText::new(text).color(Color32::WHITE);
-                egui::Button::new(text).fill(theme::QUEEN)
-            } else {
-                egui::Button::new(text)
-            };
-            if ui.add(button).on_hover_text("R").clicked() {
-                self.toggle_recording();
-            }
-            let length = clip_menu::length_text(self.settings.clips.seconds);
-            if ui.button(format!("Save the last {length}")).on_hover_text("C").clicked() {
-                self.save_last_moments();
-            }
-            self.clip_menu(ui);
-            let full = is_fullscreen(ui.ctx());
-            let text = if full { "Leave full screen" } else { "Full screen" };
-            if ui.button(text).on_hover_text("F11 or double-click").clicked() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!full));
-            }
-        });
+        let mut asked = None;
+        let keys = self.settings.keys.clone();
+        // Two buttons next to each other, or as many as there are.
+        let mut row = |ui: &mut egui::Ui, buttons: &[(Action, &str, bool, &str)]| {
+            let gaps = ui.spacing().item_spacing.x * (buttons.len() - 1) as f32;
+            let size = vec2((ui.available_width() - gaps) / buttons.len() as f32, 24.0);
+            ui.horizontal(|ui| {
+                // Otherwise the narrowest of these cards has no room for all of the words.
+                ui.spacing_mut().button_padding.x = 2.0;
+                for (action, text, is_on, help) in buttons {
+                    let button = if *is_on { red(text) } else { egui::Button::new(*text) };
+                    let button = ui.add_sized(size, button.truncate());
+                    if button.on_hover_text(keys.with_hint(help, *action)).clicked() {
+                        asked = Some(*action);
+                    }
+                }
+            });
+        };
+        let clips = &self.settings.clips;
+        let length = clip_menu::length_text(clips.seconds);
+        let recording = self.recorder.recording().is_some();
+        let text = if recording { "Stop Recording" } else { "Start Recording" };
+        row(ui, &[(Action::Record, text, recording, "Record until you stop it")]);
+        let help = format!("Keeps the last {length} ready, so you can save them");
+        let save = format!("Saves the last {length}");
+        let state = if clips.keep { "Replay: on" } else { "Replay: off" };
+        let buffer = (Action::ReplayBuffer, state, clips.keep, help.as_str());
+        row(ui, &[buffer, (Action::SaveReplay, "Save replay", false, &save)]);
+        self.clip_menu(ui);
+        let settings = (Action::Settings, "Settings", false, "Video type, folders and keys");
+        let library = (Action::Library, "Library", false, "Watch and edit your clips");
+        let full = if is_fullscreen(ui.ctx()) { "Leave full" } else { "Full screen" };
+        let full = (Action::FullScreen, full, false, "The same as a double-click");
+        row(ui, &[library, settings, full]);
+        if let Some(action) = asked {
+            self.act(&ui.ctx().clone(), action);
+        }
     }
 
     fn status_line(&self, ui: &egui::Ui, area: Rect, status: &video::Status) {
@@ -437,7 +537,7 @@ impl App {
         let write = |at, align, text: String, color| {
             painter.text(at, align, text, FontId::proportional(11.0), color)
         };
-        let version = format!("Arisuviewer {}", env!("CARGO_PKG_VERSION"));
+        let version = format!("Arisurecord {}", env!("CARGO_PKG_VERSION"));
         write(area.left_center(), Align2::LEFT_CENTER, version, theme::MOONLIGHT);
         let mode = status.mode.map_or("No picture".into(), |mode| mode.label());
         let end = write(area.right_center(), Align2::RIGHT_CENTER, mode, theme::MOONLIGHT).left();
@@ -451,36 +551,18 @@ impl App {
         Suit::Heart.paint(painter, text.left_center() - vec2(10.0, 0.0), 10.0, color);
     }
 
-    /// Opens the microphone when it is needed, and tells about its problems.
-    fn refresh_microphone(&mut self) {
-        let voice = self.recorder.voice();
-        let session = voice.as_ref().map(|feed| feed.id);
-        if session != self.voice_goes_to {
-            self.microphone.listen(voice.as_ref().map(Feed::voice_listener));
-            self.voice_goes_to = session;
-        }
-        let settings = &self.settings.microphone;
-        self.microphone.set_volume(settings.volume);
-        self.microphone.want(microphone::Wanted {
-            open: settings.on && (session.is_some() || self.trying_microphone),
-            choice: settings.choice.clone(),
+    /// Listens to the voices while they are needed, and tells about problems during a recording.
+    fn refresh_voices(&mut self) {
+        let problem = self.voices.refresh(voices::Around {
+            feed: self.recorder.voices(),
+            subject: &self.settings.clips.subject,
+            captured: self.video.status().captured.as_ref(),
             card: self.sound_card.clone(),
             game: self.audio.status().input,
+            visible: self.controls_shown,
         });
-
-        let problem = self.microphone.status().problem;
-        if problem != self.microphone_problem {
-            self.microphone_problem = problem;
-            // Not everyone has a microphone or speaks all the time, and those people know.
-            let certain = match problem {
-                Some(microphone::Problem::NotFound) => settings.choice != SoundChoice::Auto,
-                Some(microphone::Problem::Silent) => false,
-                _ => true,
-            };
-            let recording = self.recorder.recording().is_some();
-            if let Some(problem) = problem.filter(|_| certain && recording) {
-                self.tell(ClipNews::Problem(problem.text().into()));
-            }
+        if let Some(problem) = problem.filter(|_| self.recorder.recording().is_some()) {
+            self.tell(ClipNews::Problem(problem.into()));
         }
     }
 
@@ -494,7 +576,7 @@ impl App {
                 if quiet && since.elapsed() > OFFER_STAYS {
                     return;
                 }
-                (format!("Arisuviewer {version} is available."), Some("Update and restart"))
+                (format!("Arisurecord {version} is available."), Some("Update and restart"))
             }
             update::Status::Downloading { percent } => {
                 (format!("Downloading the update… {percent}%"), None)
@@ -504,7 +586,7 @@ impl App {
                 Some("Try again"),
             ),
             update::Status::Failed(Failure::Folder) => (
-                "Arisuviewer can't update itself in this folder. Move it to your Desktop.".into(),
+                "Arisurecord can't update itself in this folder. Move it to your Desktop.".into(),
                 Some("Try again"),
             ),
             update::Status::Installed => {
@@ -525,25 +607,64 @@ impl App {
         });
     }
 
-    fn card_menu(&mut self, ui: &mut egui::Ui, width: f32, status: &video::Status) {
-        let current = status.card.as_ref().map(|c| &c.link);
-        let name = status.card.as_ref().map_or("Choose a card", |c| &c.name);
-        menu(ui, "card", width, name, |ui| {
+    /// Everything that can be shown: cards, screens and the windows of other programs.
+    fn show_menu(&mut self, ui: &mut egui::Ui, width: f32, status: &video::Status) {
+        let exhibit = self.settings.exhibit.clone();
+        let name = match (&exhibit, &status.card) {
+            (Exhibit::Card, Some(card)) => card.name.clone(),
+            (Exhibit::Card, None) => "Choose what to show".into(),
+            _ => exhibit.name(),
+        };
+        let mut chosen = None;
+        menu(ui, "show", width, &name, |ui| {
+            ui.set_max_width(330.0);
+            theme::heading(ui, "Capture card");
             if status.cards.is_empty() {
                 ui.label("No capture cards or cameras found");
             }
+            let of_card = exhibit == Exhibit::Card;
             for card in &status.cards {
-                let chosen = Some(&card.link) == current;
-                if ui.selectable_label(chosen, &card.name).clicked() && !chosen {
+                let is_shown = of_card && status.card.as_ref().is_some_and(|c| c.link == card.link);
+                if ui.selectable_label(is_shown, &card.name).clicked() && !is_shown {
                     // One device cannot be the game and the camera at once.
                     let camera = &mut self.settings.layout.camera;
                     camera.take_if(|camera| camera.is(card));
-                    self.settings.card = Some(card.into());
-                    self.settings.mode = None;
-                    self.video.use_card(self.settings.card.clone(), None);
+                    let card = Some(SavedCard::from(card));
+                    if self.settings.card != card {
+                        self.settings.card = card;
+                        self.settings.mode = None;
+                        self.video.use_card(self.settings.card.clone(), None);
+                    }
+                    chosen = Some(Exhibit::Card);
                 }
             }
+
+            let there = open_now(&mut self.clip_choices);
+            theme::heading(ui, "Whole screen");
+            for screen in &there.screens {
+                let this = Exhibit::Screen(screen.device.clone());
+                if ui.selectable_label(this == exhibit, &screen.name).clicked() {
+                    chosen = Some(this);
+                }
+            }
+            theme::heading(ui, "Open programs");
+            // Long titles of web pages are cut short.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for window in &there.windows {
+                let is_shown =
+                    status.captured.as_ref() == Some(&Subject::Window(window.clone())) && !of_card;
+                if ui.selectable_label(is_shown, &window.title).clicked() {
+                    chosen = Exhibit::window(window.clone());
+                }
+            }
+            if there.windows.is_empty() {
+                ui.label("No other programs are open.");
+            }
         });
+        if let Some(chosen) = chosen.filter(|chosen| *chosen != exhibit) {
+            self.settings.exhibit = chosen.clone();
+            self.video.show(chosen);
+        }
     }
 
     fn mode_menu(&mut self, ui: &mut egui::Ui, width: f32, status: &video::Status) {
@@ -578,8 +699,10 @@ impl App {
         let open = egui::Popup::from_toggle_button_response(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                let webcams =
-                    status.cards.iter().filter(|card| status.card.as_ref() != Some(*card));
+                // The card is free while something else is shown.
+                let of_card = self.settings.exhibit == Exhibit::Card;
+                let game = status.card.as_ref().filter(|_| of_card);
+                let webcams = status.cards.iter().filter(|card| game != Some(*card));
                 let mut cameras: Vec<CameraChoice> =
                     webcams.map(|card| CameraChoice::Webcam(card.into())).collect();
                 cameras.push(CameraChoice::vtube_studio());
@@ -590,7 +713,7 @@ impl App {
                 }
                 let choices = Choices {
                     cameras,
-                    layouts: self.library.names(),
+                    layouts: self.layouts.names(),
                     picture: self.frame.picture(),
                     camera_problem: self.camera.as_ref().and_then(Camera::problem),
                     layout_problem: self.frame.problem.as_deref(),
@@ -603,12 +726,12 @@ impl App {
         match request {
             Some(Request::AddLayout) => {
                 self.frame.problem = None;
-                self.library.add();
+                self.layouts.add();
             }
-            Some(Request::ShowLayouts) => self.library.show_folder(),
+            Some(Request::ShowLayouts) => self.layouts.show_folder(),
             Some(Request::DeleteLayout(name)) => {
                 self.frame.problem = None;
-                self.library.delete(name);
+                self.layouts.delete(name);
             }
             Some(Request::AddSticker) => self.album.add(),
             Some(Request::ShowStickers) => self.album.show_folder(),
@@ -621,44 +744,51 @@ impl App {
     }
 
     fn clip_menu(&mut self, ui: &mut egui::Ui) {
-        let button =
-            ui.button("Clip settings").on_hover_text("Record the game, a screen or a window");
-        let recording = self.recorder.recording();
-        let mut request = None;
+        let subject = match &self.settings.clips.subject {
+            Subject::Viewer => "this window".into(),
+            Subject::Screen(_) => "a screen".into(),
+            subject @ Subject::Window(_) => clips::label(subject),
+        };
+        let button = egui::Button::new(format!("Record: {subject}")).truncate();
+        let button = ui
+            .add_sized(vec2(ui.available_width(), 24.0), button)
+            .on_hover_text("Choose the game, a screen or another program");
+        let recording = self.recorder.recording().is_some();
         egui::Popup::from_toggle_button_response(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                let fresh = |(at, _): &(Instant, _)| at.elapsed() < LIST_WINDOWS_EVERY;
-                let (_, choices) = match self.clip_choices.take().filter(fresh) {
-                    Some(choices) => self.clip_choices.insert(choices),
-                    None => self.clip_choices.insert((
-                        Instant::now(),
-                        clip_menu::Choices {
-                            screens: capture::screens(),
-                            windows: capture::windows(),
-                            ..clip_menu::Choices::default()
-                        },
-                    )),
-                };
+                let choices = open_now(&mut self.clip_choices);
                 choices.recording = recording;
-                choices.voice = self.settings.microphone.on;
-                request = clip_menu::panel(ui, &mut self.settings.clips, choices);
+                choices.voices = self.voices.names();
+                clip_menu::panel(ui, &mut self.settings.clips.subject, choices);
             });
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        use settings_page::Request;
+        let game = self.screen.image().map_or(vec2(1920.0, 1080.0), |(_, size)| size);
+        let around = settings_page::Around {
+            hotkeys: &self.hotkeys,
+            size: ClipView::size_for(game),
+            recording: self.recorder.recording().is_some(),
+        };
+        let Settings { clips, keys, .. } = &mut self.settings;
+        let request = self.settings_page.show(ctx, clips, keys, &around);
+        let choose = |start, title, place: usize| {
+            let (chosen, ctx) = (self.chosen_folders[place].clone(), ctx.clone());
+            files::choose_folder(self.handle, start, title, move |folder| {
+                *chosen.lock().unwrap() = Some(folder);
+                ctx.request_repaint();
+            });
+        };
         match request {
-            Some(clip_menu::Request::Start | clip_menu::Request::Stop) => self.toggle_recording(),
-            Some(clip_menu::Request::SaveLast) => self.save_last_moments(),
-            Some(clip_menu::Request::ChooseFolder) => {
-                let (chosen, ctx) = (self.chosen_folder.clone(), ui.ctx().clone());
-                let start = self.settings.clips.folder();
-                clips::choose_folder(self.handle, start, move |folder| {
-                    *chosen.lock().unwrap() = Some(folder);
-                    ctx.request_repaint();
-                });
+            Some(Request::ShowFolder) => files::show_folder(&clips.folder()),
+            Some(Request::ShowReplayFolder) => files::show_folder(&clips.replay_folder()),
+            Some(Request::ChooseFolder) => {
+                choose(clips.folder(), "Choose where your clips are saved", 0);
             }
-            Some(clip_menu::Request::ShowFolder) => {
-                let folder = self.settings.clips.folder();
-                let _ = std::fs::create_dir_all(&folder);
-                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+            Some(Request::ChooseReplayFolder) => {
+                choose(clips.replay_folder(), "Choose where your replays are saved", 1);
             }
             None => {}
         }
@@ -673,14 +803,25 @@ impl App {
         }
     }
 
-    fn save_last_moments(&mut self) {
+    fn save_replay(&mut self) {
         if self.settings.clips.keep {
             self.recorder.save_last(&self.settings.clips);
         } else {
-            let help = "To save what just happened, first turn on “Keep the last moments ready” \
-                        in the clip settings.";
+            let help = "The replay buffer is off. Turn it on, and the last moments can be saved.";
             self.tell(ClipNews::Problem(help.into()));
         }
+    }
+
+    fn toggle_replay_buffer(&mut self) {
+        let clips = &mut self.settings.clips;
+        clips.keep = !clips.keep;
+        // The key also works in other windows and in full screen, where nothing else would show it.
+        let length = clip_menu::length_text(clips.seconds);
+        let text = match clips.keep {
+            true => format!("The replay buffer is on and keeps the last {length}."),
+            false => "The replay buffer is off.".into(),
+        };
+        self.tell(ClipNews::Problem(text));
     }
 
     fn tell(&mut self, news: ClipNews) {
@@ -689,13 +830,21 @@ impl App {
 
     /// Keeps recording going, and draws the viewer for it. `shown` is when the card sent the picture
     /// that is new in this drawing.
-    fn refresh_clips(&mut self, gpu: &RenderState, shown: Option<Instant>) {
-        if let Some(folder) = self.chosen_folder.lock().unwrap().take() {
-            self.settings.clips.folder = Some(folder);
+    fn refresh_clips(&mut self, ctx: &egui::Context, gpu: &RenderState, shown: Option<Instant>) {
+        let clips = &mut self.settings.clips;
+        for (chosen, folder) in
+            self.chosen_folders.iter().zip([&mut clips.folder, &mut clips.replay_folder])
+        {
+            if let Some(chosen) = chosen.lock().unwrap().take() {
+                *folder = Some(chosen);
+            }
         }
         for event in self.recorder.events() {
             match event {
-                recorder::Event::Saved(path) => self.tell(ClipNews::Saved(path)),
+                recorder::Event::Saved(path) => {
+                    self.library_page.saved(path.clone());
+                    self.tell(ClipNews::Saved(path));
+                }
                 recorder::Event::NotSaved(problem) | recorder::Event::Ended(problem) => {
                     self.tell(ClipNews::Problem(problem));
                 }
@@ -706,7 +855,7 @@ impl App {
                 }
                 recorder::Event::Gone => {
                     self.settings.clips.subject = Subject::Viewer;
-                    let text = "What you were recording was closed. Clips show Arisuviewer again.";
+                    let text = "What you were recording was closed. Clips show Arisurecord again.";
                     self.tell(ClipNews::Problem(text.into()));
                 }
             }
@@ -723,8 +872,22 @@ impl App {
         // Taken out for a moment, because drawing needs the rest of the app.
         let Some(mut view) = self.clip_view.take() else { return };
         let live = self.video.status().phase == Phase::Live;
-        // While the game runs, only its own pictures count, or moving the mouse would add more.
-        if shown.is_some() || !live {
+        // While the game runs, only its own pictures count, or moving the mouse would add more. A
+        // program may stand still for minutes, but the camera on top of it does not.
+        let due = if live && self.settings.exhibit == Exhibit::Card {
+            shown.is_some()
+        } else {
+            let (now, pace) = (clock::now(), &mut self.clip_pace);
+            let due = pace.is_due(now);
+            if due {
+                pace.take(now);
+            } else if shown.is_some() {
+                // This picture could be the last one for a while, so it must not be lost.
+                ctx.request_repaint_after(Duration::from_millis(17));
+            }
+            due
+        };
+        if due {
             let ago = shown.map_or(Duration::ZERO, |shown| shown.elapsed());
             let time = clock::now() - ago.as_nanos() as i64 / 100;
             let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
@@ -755,7 +918,7 @@ impl App {
             if let ClipNews::Saved(path) = news
                 && ui.button("Show in folder").clicked()
             {
-                clips::show(path);
+                files::show(path);
                 done = true;
             }
         });
@@ -763,6 +926,35 @@ impl App {
             self.clip_news = None;
         }
         area.bottom() + 8.0
+    }
+
+    /// Shows in the corner how long the recording is.
+    fn show_recording(&self, ctx: &egui::Context) {
+        let Some(length) = self.recorder.recording() else { return };
+        // In the library the corner at the top has buttons.
+        let (corner, away) = if self.library_page.is_open() {
+            (Align2::RIGHT_BOTTOM, vec2(-12.0, -12.0))
+        } else {
+            (Align2::RIGHT_TOP, vec2(-12.0, 12.0))
+        };
+        egui::Area::new(Id::unique("recording"))
+            .anchor(corner, away)
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (heart, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        Suit::Heart.paint(ui.painter(), heart.center(), 13.0, theme::QUEEN);
+                        let time = egui::RichText::new(clock_text(length)).size(15.0);
+                        ui.label(time.color(theme::QUEEN));
+                        if self.voices.has_microphone() {
+                            ui.label(Icon::Microphone.text(ctx));
+                        }
+                    });
+                });
+            });
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     /// Starts and stops the camera as chosen, and fetches its newest picture.
@@ -785,7 +977,7 @@ impl App {
 
     /// Loads the chosen layout picture.
     fn refresh_layout(&mut self, gpu: &RenderState) {
-        for event in self.library.events() {
+        for event in self.layouts.events() {
             match event {
                 Event::Added(name) => {
                     layout_menu::choose(&mut self.settings.layout, Some(&name));
@@ -805,7 +997,7 @@ impl App {
             self.frame.clear(gpu);
             self.frame.name = self.settings.layout.picture.clone();
             if let Some(name) = &self.frame.name {
-                self.library.open(name.clone());
+                self.layouts.open(name.clone());
             }
         }
     }
@@ -896,10 +1088,12 @@ impl eframe::App for App {
                 // The menu could cover the new picture, which now wants to be moved.
                 egui::Popup::close_all(ctx);
             }
-            self.refresh_clips(gpu, shown);
+            self.refresh_clips(ctx, gpu, shown);
+            self.refresh_library(ctx, gpu);
         }
-        self.refresh_microphone();
+        self.refresh_voices();
         self.shortcuts(ctx);
+        self.refresh_silence();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -907,11 +1101,24 @@ impl eframe::App for App {
         let status = self.video.status();
         let sound = self.audio.status();
         // The card's sound input changes with the card, and with the port it is plugged into.
-        if status.card != self.sound_card {
-            self.sound_card = status.card.clone();
-            self.audio.play(self.settings.sound.clone(), status.card.clone());
+        self.sound_card = status.card.clone();
+        let of_card = self.settings.exhibit == Exhibit::Card;
+        let wanted = (of_card.then(|| self.settings.sound.clone()), status.card.clone());
+        if self.played.as_ref() != Some(&wanted) {
+            self.played = Some(wanted.clone());
+            self.audio.play(wanted.0, wanted.1);
         }
         let live = status.phase == Phase::Live;
+        if self.library_page.is_open() {
+            self.show_library(ui);
+            (self.controls_shown, self.menu_open, self.held) = (false, false, None);
+            self.voices.hidden();
+            let top = self.show_clip_news(&ctx, 12.0);
+            self.show_recording(&ctx);
+            self.update_notice(&ctx, top, true);
+            self.show_settings(&ctx);
+            return;
+        }
 
         let area = ctx.viewport_rect();
         let idle = ctx.input(|i| {
@@ -923,11 +1130,12 @@ impl eframe::App for App {
         });
         let on_controls =
             ctx.layer_id_at(ctx.pointer_latest_pos().unwrap_or_default()).is_some_and(|layer| {
-                ["controls", "update", "clip"].map(Id::unique).contains(&layer.id)
+                ["controls", "update", "clip", "settings"].map(Id::unique).contains(&layer.id)
             });
         // While something is being moved, the picture it is on must not change its size.
         let busy = self.menu_open || on_controls || self.held.is_some();
         let wanted = !live || busy || idle < CONTROLS_STAY;
+        self.controls_shown = wanted;
         let shown = Id::unique("controls shown");
         let shown = ctx.animate_bool_with_time_and_easing(shown, wanted, 0.15, cubic_out);
         let controls = Rect::from_min_size(
@@ -961,14 +1169,22 @@ impl eframe::App for App {
         }
 
         let mut notices_end = 24.0;
-        if let Some((title, hint)) = message(&status) {
+        if let Some((title, hint)) = message(&status, &self.settings.exhibit) {
             let middle = scene.game.clip.center();
             let font = FontId::proportional;
             let painter = ui.painter();
             painter.text(middle, Align2::CENTER_BOTTOM, title, font(26.0), Color32::WHITE);
             let below = middle + vec2(0.0, 10.0);
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
-        } else if let Some(text) = sound_notice(&sound) {
+        } else if let Exhibit::Screen(device) = &self.settings.exhibit {
+            // Unlike the others this is no problem for some people, so it goes with the controls.
+            if wanted && capture::screen_of(self.handle).as_ref() == Some(device) {
+                let text = "Arisurecord is on the screen it shows, so it shows itself again and \
+                            again. Move it to another screen, or show a single program.";
+                notices_end =
+                    notice(&ctx, Id::unique("sound"), notices_end, text, |_| ()).bottom() + 8.0;
+            }
+        } else if let Some(text) = sound_notice(&sound).filter(|_| of_card) {
             let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
                 if sound.input_muted && ui.button("Unmute").clicked() {
                     self.audio.unmute_input();
@@ -978,34 +1194,14 @@ impl eframe::App for App {
         }
 
         notices_end = self.show_clip_news(&ctx, notices_end);
-        if let Some(length) = self.recorder.recording() {
-            egui::Area::new(Id::unique("recording"))
-                .anchor(Align2::RIGHT_TOP, vec2(-12.0, 12.0))
-                .order(egui::Order::Foreground)
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let size = Vec2::splat(13.0);
-                            let (heart, _) = ui.allocate_exact_size(size, Sense::hover());
-                            Suit::Heart.paint(ui.painter(), heart.center(), 13.0, theme::QUEEN);
-                            let time = egui::RichText::new(clock_text(length)).size(15.0);
-                            ui.label(time.color(theme::QUEEN));
-                            if self.settings.microphone.on {
-                                ui.label(Icon::Microphone.text(&ctx));
-                            }
-                        });
-                    });
-                });
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-
+        self.show_recording(&ctx);
         self.update_notice(&ctx, notices_end, !wanted);
+        self.show_settings(&ctx);
         if shown > 0.0 {
             let now = Instant::now();
             let heard = if self.settings.muted { 0.0 } else { self.settings.volume.powi(2) };
-            self.levels[0].update(self.audio.health().peak * heard, now);
-            self.levels[1].update(self.microphone.peak(), now);
+            self.level.update(self.audio.health().peak * heard, now);
+            self.voices.measure(now);
             egui::Area::new(Id::unique("controls"))
                 .fixed_pos(controls.min)
                 .constrain(false)
@@ -1015,7 +1211,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             self.menu_open = false;
-            self.trying_microphone = false;
+            self.voices.hidden();
             if is_fullscreen(&ctx) {
                 ctx.set_cursor_icon(CursorIcon::None);
             }
@@ -1026,6 +1222,8 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.settings.voices = self.voices.saved();
+        self.settings.unfinished = self.library_page.unfinished();
         eframe::set_value(storage, SETTINGS, &self.settings);
         keep_usable_window(storage, &mut self.window);
     }
@@ -1158,17 +1356,20 @@ fn menu(ui: &mut egui::Ui, id: &str, width: f32, name: &str, rows: impl FnOnce(&
         .show_ui(ui, rows);
 }
 
-/// A list of sound inputs to choose from.
-fn inputs<'a>(
-    ui: &mut egui::Ui,
-    choice: &mut SoundChoice,
-    automatic: &str,
-    sounds: impl Iterator<Item = &'a Sound>,
-) {
-    ui.selectable_value(choice, SoundChoice::Auto, automatic);
-    for input in sounds {
-        let value = SoundChoice::Input { name: input.name.clone(), id: input.id.clone() };
-        ui.selectable_value(choice, value, &input.name);
+/// The screens and windows there are now. Looking them up for every picture would be slow.
+fn open_now(known: &mut Option<(Instant, clip_menu::Choices)>) -> &mut clip_menu::Choices {
+    let known = known.get_or_insert_with(|| (Instant::now(), look_around()));
+    if known.0.elapsed() > LIST_WINDOWS_EVERY {
+        *known = (Instant::now(), look_around());
+    }
+    &mut known.1
+}
+
+fn look_around() -> clip_menu::Choices {
+    clip_menu::Choices {
+        screens: capture::screens(),
+        windows: capture::windows(),
+        ..clip_menu::Choices::default()
     }
 }
 
@@ -1217,15 +1418,23 @@ fn effects_panel(ui: &mut egui::Ui, effects: &mut Effects) {
 }
 
 /// What to say in place of the picture, as a title and a hint.
-fn message(status: &video::Status) -> Option<(String, String)> {
-    let name = status.card.as_ref().map_or("your capture card", |c| c.name.as_str());
+fn message(status: &video::Status, exhibit: &Exhibit) -> Option<(String, String)> {
+    if status.phase == Phase::Live {
+        return None;
+    }
+    let name = match exhibit {
+        Exhibit::Card => {
+            status.card.as_ref().map_or("your capture card".into(), |c| c.name.clone())
+        }
+        _ => exhibit.name(),
+    };
     let (title, hint) = match status.phase {
         Phase::Live => return None,
         Phase::Opening => (format!("Opening {name}…"), String::new()),
         Phase::Trouble(problem) => match problem {
             Problem::NoCardChosen => (
                 "Which one is your capture card?".into(),
-                "Pick it under Capture card below, or plug it in now.".into(),
+                "Pick it next to Show below, or plug it in now.".into(),
             ),
             Problem::Unplugged => (
                 format!("Can't find {name}"),
@@ -1244,6 +1453,15 @@ fn message(status: &video::Status) -> Option<(String, String)> {
                 format!("No picture from {name}"),
                 "Check that the console is on and the HDMI cable is in the card's input.".into(),
             ),
+            Problem::Gone => (
+                format!("{name} is not open"),
+                "It comes back by itself when it is. Or pick something else next to Show below."
+                    .into(),
+            ),
+            Problem::Minimised => (
+                format!("{name} is minimised"),
+                "Open its window again. It may be behind other windows.".into(),
+            ),
             Problem::Other(code) => (
                 format!("{name} isn't working"),
                 format!("{} ({:#010X}). Still trying.", code.message(), code.0),
@@ -1259,6 +1477,8 @@ fn sound_notice(sound: &audio::Status) -> Option<&'static str> {
         Some("No headphones or speakers found. Sound will return when they do.")
     } else if sound.input.is_none() {
         Some("No sound from the card. Choose a sound input with the wheel under Sound below.")
+    } else if sound.input_hung {
+        Some("Your capture card has stopped sending sound. Unplug it and plug it back in.")
     } else if sound.input_muted {
         Some("The card's sound is muted in Windows.")
     } else {
@@ -1302,6 +1522,40 @@ mod tests {
         assert_eq!(usable_window(&storage), None);
         keep_usable_window(&mut storage, &mut last);
         assert_eq!(storage.0[WINDOW], good);
+    }
+
+    /// What 0.9.0 saved, which had one microphone and no other sounds for clips.
+    #[test]
+    fn older_settings_keep_everything() {
+        let old = "(card:None,mode:None,sound:Auto,volume:0.55,muted:true,effects:(on:true,amounts:(sharpness:0.4,glow:0.0,vignette:0.0,scanlines:0.0,brightness:0.0,contrast:0.25,color:0.45,warmth:0.0)),layout:(camera:Some(Spout(\"VTubeStudioSpout\")),opening:Automatic,place:BottomRight,dragged:None,size:0.52,make_room:false,picture:None,stickers:[(name:\"a.jpg\",shown:false,placed:Some((size:0.4,at:(point:(x:0.9,y:0.5),at:(x:0.9,y:0.5)))))]),clips:(subject:Viewer,keep:false,seconds:30,folder:None),microphone:(on:true,choice:Input(name:\"Mic In\",id:\"{0}.{1}\"),volume:0.7))";
+        let mut storage = Saved::default();
+        storage.0.insert("settings".into(), old.into());
+        let settings: Settings = eframe::get_value(&storage, "settings").unwrap();
+        let settings = settings.loaded();
+        assert_eq!((settings.volume, settings.muted), (0.55, true));
+        assert_eq!(settings.exhibit, Exhibit::Card);
+        assert_eq!(settings.effects.amounts.color, 0.45);
+        assert_eq!(settings.layout.stickers.len(), 1);
+        assert!(settings.layout.camera.is_some());
+        let choice = SoundChoice::Input { name: "Mic In".into(), id: "{0}.{1}".into() };
+        let microphone = Voice { source: Source::Microphone(choice), on: true, volume: 0.7 };
+        let desktop = Voice { source: Source::Desktop, on: true, volume: 1.0 };
+        assert_eq!(settings.voices, [microphone, desktop]);
+
+        // Afterwards the voices count, also those that were removed.
+        let mut storage = Saved::default();
+        let shown = Exhibit::Window {
+            file: "game.exe".into(),
+            window: capture::Window { handle: 7, title: "A (game)".into() },
+        };
+        let new = Settings { voices: Vec::new(), exhibit: shown, ..settings };
+        eframe::set_value(&mut storage, "settings", &new);
+        let read: Settings = eframe::get_value(&storage, "settings").unwrap();
+        let read = read.loaded();
+        assert!(read.voices.is_empty());
+        let Exhibit::Window { file, window } = read.exhibit else { panic!("not kept") };
+        assert_eq!((file.as_str(), window.title.as_str()), ("game.exe", "A (game)"));
+        assert_eq!(window.handle, 0, "another window may have this number next time");
     }
 
     /// The settings must survive being written and read again, or everything would be lost.

@@ -28,7 +28,8 @@ const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// all, one may also be switched off.
 const SILENT_AFTER: Duration = Duration::from_secs(5);
 
-/// What people can choose about their microphone.
+/// What people could choose about their only microphone up to version 0.9.0. It is still read, so
+/// that nobody has to choose again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -37,11 +38,6 @@ pub struct Settings {
     pub choice: SoundChoice,
     /// 1 leaves the voice as loud as it comes in.
     pub volume: f32,
-}
-
-impl Settings {
-    /// Many microphones are quiet next to a game, so they can be made louder than they are.
-    pub const LOUDEST: f32 = 2.0;
 }
 
 impl Default for Settings {

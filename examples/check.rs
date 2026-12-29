@@ -10,10 +10,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use arisuviewer::audio::Audio;
-use arisuviewer::devices::{SavedCard, SoundChoice};
-use arisuviewer::modes::{Mode, PixelFormat, menu_modes};
-use arisuviewer::video::{Layout, Phase, Video};
+use arisurecord::audio::Audio;
+use arisurecord::devices::{SavedCard, SoundChoice};
+use arisurecord::exhibit::Exhibit;
+use arisurecord::modes::{Mode, PixelFormat, menu_modes};
+use arisurecord::video::{Layout, Phase, Video};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -29,10 +30,10 @@ fn main() {
     let started = Instant::now();
     let (wake, woken) = std::sync::mpsc::channel();
     let wake = Mutex::new(wake);
-    let video = Video::start(device, mode, move || {
+    let video = Video::start(Exhibit::Card, device, mode, move || {
         let _ = wake.lock().unwrap().send(());
     });
-    let audio = Audio::start(SoundChoice::Auto, 1.0, true, || {}).expect("audio");
+    let audio = Audio::start(Some(SoundChoice::Auto), 1.0, true, || {}).expect("audio");
 
     let mut arrivals = Vec::new();
     let mut card = None;
@@ -51,7 +52,7 @@ fn main() {
         }
         if status.card != card {
             card = status.card.clone();
-            audio.play(SoundChoice::Auto, status.card.clone());
+            audio.play(Some(SoundChoice::Auto), status.card.clone());
         }
         if let Some(picture) = video.take_picture() {
             if arrivals.is_empty() {

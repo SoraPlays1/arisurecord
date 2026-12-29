@@ -5,8 +5,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arisuviewer::NAME;
-use arisuviewer::app::{App, SMALLEST_WINDOW, WINDOW_SIZE};
+use arisurecord::app::{App, SMALLEST_WINDOW, WINDOW_SIZE};
+use arisurecord::{NAME, old_name};
 use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use eframe::{egui, wgpu};
@@ -21,6 +21,7 @@ use windows::core::PCWSTR;
 fn main() -> eframe::Result {
     let exe = std::env::current_exe().unwrap_or_default();
     let restart = Arc::new(AtomicBool::new(false));
+    old_name::bring_settings();
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::DX12;

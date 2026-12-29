@@ -16,15 +16,22 @@ pub fn now() -> i64 {
 }
 
 /// Limits how many pictures are taken, for sources that send more than a video needs.
-#[derive(Default)]
 pub struct Pace {
     due: i64,
+    every: i64,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self::new(60)
+    }
 }
 
 impl Pace {
-    /// Slightly more often than 60 times a second, so that nothing is lost of a source that runs a
-    /// little fast.
-    const EVERY: i64 = SECOND / 61;
+    pub fn new(fps: u32) -> Self {
+        // Slightly more often, so that nothing is lost of a source that runs a little fast.
+        Self { due: 0, every: SECOND * 60 / 61 / i64::from(fps) }
+    }
 
     pub fn is_due(&self, time: i64) -> bool {
         time >= self.due
@@ -33,7 +40,7 @@ impl Pace {
     /// Counts a picture that was taken at `time`.
     pub fn take(&mut self, time: i64) {
         // After a break this starts afresh. Half a step leaves room for a picture that comes early.
-        self.due = (self.due + Self::EVERY).max(time + Self::EVERY / 2);
+        self.due = (self.due + self.every).max(time + self.every / 2);
     }
 
     /// When the next picture is wanted.

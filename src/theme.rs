@@ -18,14 +18,14 @@ pub const NIGHT: Color32 = Color32::from_rgb(28, 32, 60);
 const FLOOR: [Color32; 2] = [Color32::from_rgb(40, 47, 86), Color32::from_rgb(54, 63, 110)];
 /// Text on the floor.
 pub const MOONLIGHT: Color32 = Color32::from_rgb(214, 222, 245);
-const CARD: Color32 = Color32::from_rgb(252, 247, 236);
-const GOLD: Color32 = Color32::from_rgb(209, 168, 88);
+pub const CARD: Color32 = Color32::from_rgb(252, 247, 236);
+pub const GOLD: Color32 = Color32::from_rgb(209, 168, 88);
 pub const INK: Color32 = Color32::from_rgb(56, 46, 82);
 pub const FAINT: Color32 = Color32::from_rgb(118, 106, 134);
 /// The buttons have the colours of Alice's dress.
-const DRESS: Color32 = Color32::from_rgb(205, 221, 246);
+pub const DRESS: Color32 = Color32::from_rgb(205, 221, 246);
 const DRESS_HOVERED: Color32 = Color32::from_rgb(226, 236, 253);
-const CHOSEN: Color32 = Color32::from_rgb(88, 119, 192);
+pub const CHOSEN: Color32 = Color32::from_rgb(88, 119, 192);
 pub const WARNING: Color32 = Color32::from_rgb(170, 78, 0);
 /// The Queen's red, for recording and deleting.
 pub const QUEEN: Color32 = Color32::from_rgb(196, 32, 66);
@@ -84,6 +84,10 @@ pub fn apply(ctx: &egui::Context, window: isize) {
         style.spacing.button_padding = vec2(8.0, 3.0);
         style.spacing.menu_margin = 10.into();
         style.spacing.slider_rail_height = 5.0;
+        // They show that there is more, so they must not hide until the mouse is there.
+        style.spacing.scroll = egui::style::ScrollStyle::thin();
+        style.spacing.scroll.foreground_color = true;
+        style.spacing.scroll.dormant_handle_opacity = 0.45;
         for (kind, font) in &mut style.text_styles {
             if !matches!(kind, egui::TextStyle::Heading | egui::TextStyle::Small) {
                 font.size = 13.0;
@@ -110,7 +114,7 @@ const ICONS: &str = "icons";
 
 /// Fonts that come with Windows, in front of the ones that come with egui: one for reading, one
 /// like in an old storybook for titles, and one with icons.
-fn fonts(ctx: &egui::Context) -> FontDefinitions {
+pub fn fonts(ctx: &egui::Context) -> FontDefinitions {
     let folder = std::env::var_os("WINDIR").unwrap_or_default();
     let folder = std::path::Path::new(&folder).join("Fonts");
     let read = |name: &str| std::fs::read(folder.join(name)).ok().map(FontData::from_owned);
@@ -142,7 +146,8 @@ fn family(ctx: &egui::Context, name: &str) -> Option<FontFamily> {
     is_there.then(|| FontFamily::Name(name.into()))
 }
 
-fn story_font(ctx: &egui::Context, size: f32) -> FontId {
+/// The font for titles.
+pub fn story_font(ctx: &egui::Context, size: f32) -> FontId {
     match family(ctx, STORY) {
         Some(family) => FontId::new(size, family),
         // Other fonts are much larger at the same size.
@@ -156,6 +161,11 @@ pub enum Icon {
     Microphone,
     Settings,
     Bin,
+    Back,
+    Undo,
+    Redo,
+    Play,
+    Pause,
 }
 
 impl Icon {
@@ -166,6 +176,11 @@ impl Icon {
             Self::Microphone => ("\u{E720}", "🎤"),
             Self::Settings => ("\u{E713}", "⚙"),
             Self::Bin => ("\u{E74D}", "🗑"),
+            Self::Back => ("\u{E72B}", "⬅"),
+            Self::Undo => ("\u{E7A7}", "↺"),
+            Self::Redo => ("\u{E7A6}", "↻"),
+            Self::Play => ("\u{E768}", "▶"),
+            Self::Pause => ("\u{E769}", "⏸"),
         };
         match family(ctx, ICONS) {
             Some(family) => RichText::new(windows).family(family),
@@ -289,11 +304,16 @@ pub fn stack(
     inside(ui, area, |ui| contents(ui, *chosen));
 }
 
+/// Draws a card with nothing on it.
+pub fn plain_card(painter: &Painter, area: Rect) {
+    painter.rect_filled(area, CARD_ROUND, CARD);
+    painter.rect_stroke(area, CARD_ROUND, Stroke::new(1.5, GOLD), StrokeKind::Inside);
+}
+
 /// Draws an empty card and returns the part for its title.
 fn paint_card(ui: &egui::Ui, area: Rect, suit: Suit) -> Rect {
     let painter = ui.painter();
-    painter.rect_filled(area, CARD_ROUND, CARD);
-    painter.rect_stroke(area, CARD_ROUND, Stroke::new(1.5, GOLD), StrokeKind::Inside);
+    plain_card(painter, area);
     let line = Stroke::new(1.0, GOLD.gamma_multiply(0.45));
     painter.rect_stroke(area.shrink(4.0), CornerRadius::same(7), line, StrokeKind::Inside);
     let top = area.with_max_y(area.top() + TITLE_HEIGHT + 2.0).with_min_y(area.top() + 2.0);
@@ -306,6 +326,12 @@ fn paint_card(ui: &egui::Ui, area: Rect, suit: Suit) -> Rect {
 fn inside(ui: &mut egui::Ui, area: Rect, contents: impl FnOnce(&mut egui::Ui)) {
     let area = area.with_min_y(area.top() + TITLE_HEIGHT).shrink2(vec2(MARGIN, 0.0));
     ui.scope_builder(UiBuilder::new().max_rect(area), contents);
+}
+
+/// The place for a small button on the right of a card's title. `contents` is the card without it.
+pub fn beside_title(contents: Rect, width: f32) -> Rect {
+    let right = pos2(contents.right() - 22.0, contents.top() - 3.0);
+    Rect::from_min_max(right - vec2(width, 21.0), right)
 }
 
 /// The title of a part of a menu.

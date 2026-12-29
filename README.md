@@ -1,20 +1,26 @@
-# Arisuviewer
+# Arisurecord
 
-<img src="assets/logo.png" alt="The Arisuviewer logo, a pixel art girl with long blond hair and a rabbit-ear bow" width="128">
+<img src="assets/logo.png" alt="The Arisurecord logo, a pixel art girl with long blond hair and a rabbit-ear bow" width="128">
 
-Shows your capture card's picture and sound on your PC, and nothing else. It is a lightweight alternative to opening OBS just to play a console on your monitor or show it to friends in Discord.
+Shows your capture card's picture and sound on your PC. It is a lightweight alternative to opening OBS just to play a console on your monitor or show it to friends in Discord.
 
 - Starts in the best 60 fps mode your card offers, with low delay
 - Plays the card's own sound through your Windows default output
+- Can show a whole screen or any open program instead of the card
 - Comes back by itself when the card or your headphones reconnect
 - Keeps sound in step with the picture instead of letting it fall behind
 - Can sharpen the picture, change its colors, or make it look like an old TV
 - Shows your webcam or VTube Studio model with the game, and fits the game into your own stream layout
 - Lets you put your own pictures on the screen, such as a logo or a drawing
-- Records clips with sound and your voice, of the game, a whole screen or any window
+- Records clips of the game, a whole screen or any window, with your voice and your friends' voices
+- Keeps the last moments ready in a replay buffer, so you can save something great after it happened
+- Has a library where you watch your clips, trim and cut them, put them together, and add text, pictures and music
+- Lets you choose your own keys
 - Updates itself with one click
 
 It does not broadcast to Twitch or YouTube.
+
+Arisurecord was called Arisuviewer up to version 0.10. Your settings, layouts, pictures and clips come along.
 
 ## Run it
 
@@ -22,17 +28,19 @@ You need Windows 10 or 11 and a capture card that Windows sees as a camera, whic
 
 ### Download
 
-Get `Arisuviewer.exe` from the [latest release](https://github.com/SoraPlays1/arisuviewer/releases/latest) and double-click it. There is nothing to install.
+Get `Arisurecord.exe` from the [latest release](https://github.com/SoraPlays1/arisurecord/releases/latest) and double-click it. There is nothing to install.
 
 Windows may warn you the first time, because the app is not signed. Click **More info**, then **Run anyway**.
 
 ### Update
 
-When there is a new version, Arisuviewer says so at the top of its window. Click **Update and restart**, and it downloads the new version and opens it. Nothing changes until you click, and **Later** hides the message until the next time you open the app.
+When there is a new version, Arisurecord says so at the top of its window. Click **Update and restart**, and it downloads the new version and opens it. Nothing changes until you click, and **Later** hides the message until the next time you open the app.
 
 To find out, the app asks GitHub for the latest version each time it opens. That request contains the app's version, and nothing about you or your card.
 
 Version 0.2.0 and older cannot update themselves, so download the latest release once.
+
+If you update from Arisuviewer, the file on your PC keeps the name `Arisuviewer.exe`. You can rename it when the app is closed.
 
 ### Build from source
 
@@ -44,28 +52,47 @@ Version 0.2.0 and older cannot update themselves, so download the latest release
    cargo run --release
    ```
 
-The finished program is `target\release\arisuviewer.exe`. It is a single file that you can copy anywhere.
+The finished program is `target\release\arisurecord.exe`. It is a single file that you can copy anywhere.
 
 ## Use it
 
 Move the mouse to see the controls. They lie at the bottom of the window as three playing cards, and hide again when the mouse rests, so friends in Discord only see the game:
 
-- **Picture:** your capture card, the picture mode, your camera, layout and pictures, and the effects.
-- **Sound:** the game and your microphone. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel to choose another input.
-- **Controls:** recording, clips and full screen.
+- **Picture:** what to show, the picture mode, your camera, layout and pictures, and the effects.
+- **Sound:** the game, your microphone, and everything else you hear. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel for its settings.
+- **Controls:** recording, the replay buffer, the library, the settings and full screen.
 
 In a narrow window you see one card at a time. Click a title to switch.
 
-| Key | Action |
-|---|---|
-| F11 or double-click | Full screen on or off |
-| Esc | Leave full screen |
-| M | Mute |
-| E | Effects on or off |
-| R | Start recording, or stop and save |
-| C | Save what just happened |
-| Ctrl+Shift+F9 | The same as R, while you are in any program |
-| Ctrl+Shift+F10 | The same as C, while you are in any program |
+### Keys
+
+| What it does | Key | In any program |
+|---|---|---|
+| Start recording, or stop and save | R | Ctrl+Shift+F9 |
+| Save the replay | C | Ctrl+Shift+F10 |
+| Replay buffer on or off | | |
+| Mute the game | M | |
+| Effects on or off | E | |
+| Full screen on or off | F11 | |
+| Open the library | L | |
+| Open the settings | O | |
+| Play or pause, while editing a clip | Space | |
+| Split the clip | S | |
+| Delete what is selected | Delete | |
+| Undo and redo | Ctrl+Z and Ctrl+Y | |
+
+You can change all of these. Click **Settings** on the Controls card, then **Keys**, click a key and press the new one. The first four can also have a key that works while you are in any other program. **Reset all keys** brings back the ones above.
+
+Two things always work: double-click the picture for full screen, and press Esc to go back.
+
+### Show a screen or a program instead of the card
+
+Open the list next to **Show** on the Picture card and choose a capture card, a whole screen or an open program. Your camera, layout, pictures and effects stay on top of whatever you choose.
+
+- When you close the program, Arisurecord waits for it and shows it again as soon as it is back.
+- A minimised window cannot be shown. It may be behind other windows, though.
+- A screen or a program already plays its own sound on your PC, so Arisurecord does not play it a second time. It is in your clips all the same.
+- When you show the screen that Arisurecord is on, it shows itself again and again. Move it to another screen, or choose a single program.
 
 ### Change how the picture looks
 
@@ -106,28 +133,67 @@ A PNG keeps its see-through parts, and the mouse reaches through them to what is
 
 ### Make clips
 
-Click **Clip settings** and choose what to record:
+Click **Record: this window** on the Controls card and choose what to record:
 
-- **Arisuviewer:** the game with your camera, layout and pictures, but without the menus. The sound is the game's, even while you have it muted.
-- **A screen:** everything you see on it, with everything your PC plays, including your friends' voices in Discord.
-- **A window**, such as your browser: only that window, with only the sound of its program.
+- **Arisurecord:** what it shows, with your camera, layout and pictures, but without the menus. It has the sound of what it shows, even while you have the game muted.
+- **A screen:** everything you see on it, with everything your PC plays.
+- **A window**, such as your browser: only that window, with the sound of its program.
 
-Your microphone is added to each of them. To leave it out, click the microphone on the Sound card. You can do that during a recording too.
+#### Choose what is heard in clips
 
-Arisuviewer only listens to your microphone while it records, while **Keep the last moments ready** is ticked, and while you choose a microphone. Your voice only goes into clips. Arisuviewer never plays it, so friends in Discord hear you through Discord alone.
+Two sounds are added to each clip. Each has its own volume on the Sound card:
 
-There are two ways to make a clip, and you can use both:
+- **Microphone:** your voice.
+- **Desktop:** your friends in Discord, music, and everything else your PC plays. Nothing is in a clip twice, even when the clip has some of these sounds already.
+
+Click the microphone or the speaker of a sound to leave it out. You can do that during a recording too. Tell your friends that their voices are in your clips before you share them.
+
+Click **Add a sound…** for another microphone or for a single program. To have only your friends without the rest of your PC, switch **Desktop** off and add **Discord**. A program appears in the list while it plays sound. To remove a sound, click its wheel, then **Remove**.
+
+Arisurecord only listens to your microphone while it records, while the replay buffer is on, and while you choose a microphone. The added sounds only go into clips. Arisurecord never plays them, so friends in Discord hear you through Discord alone.
+
+#### Record or save a replay
+
+There are two ways to make a clip, and you can use both at the same time:
 
 - **Record:** press R to start, and R again to stop and save.
-- **Save what just happened:** tick **Keep the last moments ready** and choose how many seconds. When something good happens, press C, and it is saved from before you pressed the key. Until then, nothing is written to your disk.
+- **Replay buffer:** click **Replay: off** to turn it on. From then on, Arisurecord keeps the last moments in memory. When something good happens, press C, and it is saved from before you pressed the key. Until then, nothing is written to your disk.
 
-Clips are MP4 files in the **Arisuviewer** folder inside your Videos folder. Click **Change folder…** to put them somewhere else. They have up to 60 pictures a second and are at most 2560 × 1440 large. One minute of a busy game takes about 110 MB.
+#### Choose the video type, the quality and the folder
+
+Click **Settings** on the Controls card.
+
+| Setting | Choices |
+|---|---|
+| Video type | **MP4** plays everywhere. **MKV** still plays if your PC crashes during a recording, but Discord does not play it in the chat. **MOV** is for video programs on a Mac. |
+| Quality | **Small files**, **Normal**, **High** or **Best**. The settings say how much room a minute takes, which is up to 112 MB with Normal. |
+| Pictures per second | 30 or 60 |
+| Where clips are saved | The **Arisurecord** folder inside your Videos folder, or any other. Replays can have their own folder. |
+| How much the replay buffer keeps | From 15 seconds to 5 minutes. The longer it is, the more memory it needs. |
+
+Clips are at most 2560 × 1440 large.
+
+### Watch and edit your clips
+
+Click **Library** on the Controls card. It shows all your clips, with the newest first. Click the picture of a clip to watch it, or **Edit** to change it. You can also rename clips there, or delete them, which moves them to the Windows Recycle Bin. A recording goes on while the library is open.
+
+In the editor, the timeline at the bottom shows your clip from left to right:
+
+- **Trim:** drag the start or the end of the clip.
+- **Cut something out:** click the moment where it starts and click **Split**. Do the same where it ends. Then click the part in between and press Delete.
+- **Put clips together:** click **+ Clip**, or tick several clips in the library and click **Edit clips together**. Drag them into the right order in the timeline.
+- **Add text, pictures or music:** click **+ Text**, **+ Picture** or **+ Music**. Drag text and pictures to their place in the picture, and drag their corners to change their size. Drag their ends in the timeline to choose when they are there.
+- **Change the loudness:** click a clip or music in the timeline and move the slider.
+
+**Save as new clip** writes a new file with the video type and quality from the settings. The clips you started with never change. If you leave without saving, your work waits in the library as **Not saved yet**.
+
+To edit a video from somewhere else on your PC, click **Edit another video…**. It can be anything that Windows can play.
 
 ### Show it in Discord
 
-In a call, choose **Share Your Screen**, pick the **Arisuviewer** window rather than the whole screen, and leave sound sharing on.
+In a call, choose **Share Your Screen**, pick the **Arisurecord** window rather than the whole screen, and leave sound sharing on.
 
-Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for them too.
+Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for them too. When Arisurecord shows a screen or a program instead of the card, they see it but do not hear it.
 
 ## If something is wrong
 
@@ -135,22 +201,25 @@ Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for
 |---|---|
 | "Another program is using…" | Close OBS or any other app showing the card. |
 | "The card's sound is muted in Windows" | Click **Unmute**. |
+| "Your capture card has stopped sending sound" | Unplug the card's USB cable and plug it back in. The card itself has stopped, so restarting the app does not help. |
 | Black picture from a PlayStation | Turn off HDCP in the console's HDMI settings. |
-| "Arisuviewer can't update itself in this folder" | Move `Arisuviewer.exe` to your Desktop, open it there and try again. |
+| "Arisurecord can't update itself in this folder" | Move `Arisurecord.exe` to your Desktop, open it there and try again. |
 | VTube Studio does not appear | Turn on Spout2 in VTube Studio. On a laptop with two graphics chips, make both programs use the same one in **Settings > System > Display > Graphics**. |
 | My model has a colored background | In VTube Studio, choose the **Color Picker** background and turn on **Transparent in capture**. |
 | The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
+| My friends are not in my clips | Watch the hearts next to **Desktop** while they speak. If it is switched off, click its speaker. |
 | My voice is not in my clips | Speak while you record and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
 | "Windows is blocking your microphone" | In Windows, open **Settings > Privacy & security > Microphone** and allow desktop apps to use it. |
 | My headset sounds worse while I record | Many Bluetooth headsets do that while their microphone is in use. Choose another microphone, or leave yours out. |
 | The game echoes in my clips | Your microphone hears your speakers. Wear headphones. |
-| A clip of a window is black | Some programs, such as film services, do not allow recording. |
-| A clip of a window has no sound | On older versions of Windows 10 one program cannot be heard on its own. Record the whole screen instead. |
+| A program is black in Arisurecord or in a clip | Some programs, such as film services, do not allow it. |
+| A clip of a window has no sound, or **Desktop** stays silent | Older versions of Windows 10 cannot tell programs apart. Install the Windows updates, or record the whole screen instead. |
 | There is a yellow line around a window or screen while it is recorded | Windows 10 draws it to show that something is being recorded. |
-| Ctrl+Shift+F9 or Ctrl+Shift+F10 does nothing | Another program uses the same keys. Use R and C in Arisuviewer's window. |
+| Ctrl+Shift+F9 or Ctrl+Shift+F10 does nothing | Another program uses the same keys. Click **Settings**, then **Keys**, and choose others. |
+| "This clip can't be read" | Windows cannot play that video, or the file is damaged. If it plays in another program, save it there as an MP4. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |
 
-To check a card in detail, close Arisuviewer and run `cargo run --release --example check`. Add `-- --device "NAME"` to check a webcam.
+To check a card in detail, close Arisurecord and run `cargo run --release --example check`. Add `-- --device "NAME"` to check a webcam.
 
 ## Make a release
 

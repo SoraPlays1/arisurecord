@@ -5,7 +5,7 @@
 //! finished video, so saving them only means writing a file.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,10 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::Result;
 
 use crate::audio::Listener;
-use crate::capture::{self, End, Frame, Pool, Subject};
+use crate::capture::{self, End, Frame, Pool, Shape, Subject};
 use crate::clip_file::ClipFile;
-use crate::clips::{self, Clips};
-use crate::clock::{self, SECOND};
+use crate::clips::{self, Clips, Style, VideoType};
+use crate::clock::{self, Pace, SECOND};
 use crate::encoder::{Encoder, MediaFoundation, Packet};
 use crate::pc_sound::{self, Sounds};
 use crate::track::Mix;
@@ -53,22 +53,29 @@ pub enum Event {
 enum Input {
     Picture(Frame),
     Sound(i64, Vec<f32>),
-    /// What the microphone heard.
-    Voice(i64, Vec<f32>),
+    /// What one of the voices said.
+    Voice(u64, i64, Vec<f32>),
     Ended(Result<End>),
     Record {
-        folder: PathBuf,
+        goal: Goal,
         at: i64,
     },
     Stop {
         at: i64,
     },
     SaveLast {
-        folder: PathBuf,
+        goal: Goal,
         at: i64,
     },
     Keep(Option<i64>),
     Quit,
+}
+
+/// Where a file goes, and what kind it is.
+#[derive(Clone, Debug)]
+struct Goal {
+    folder: PathBuf,
+    video_type: VideoType,
 }
 
 type Events = Arc<Mutex<Vec<Event>>>;
@@ -85,6 +92,7 @@ pub struct Recorder {
 
 struct Session {
     subject: Subject,
+    style: Style,
     keep: Option<i64>,
     /// When the recording began, if there is one.
     recording: Option<Instant>,
@@ -92,8 +100,7 @@ struct Session {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Where the viewer's pictures and sound go, because no one else can capture those, and the
-/// person's voice.
+/// Where the viewer's pictures and sound go, because no one else can capture those, and the voices.
 #[derive(Clone)]
 pub struct Feed {
     pub id: u64,
@@ -124,10 +131,11 @@ impl Feed {
         })
     }
 
-    pub fn voice_listener(&self) -> Listener {
+    /// `voice` is a number that no other voice has.
+    pub fn voice_listener(&self, voice: u64) -> Listener {
         let inbox = self.inbox.clone();
         Box::new(move |time, sound| {
-            let _ = inbox.send(Input::Voice(time, sound.to_vec()));
+            let _ = inbox.send(Input::Voice(voice, time, sound.to_vec()));
         })
     }
 }
@@ -144,8 +152,9 @@ impl Recorder {
         let keep = clips.keep.then(|| i64::from(clips.seconds) * SECOND);
         if let Some(session) = &mut self.session {
             let recording = session.recording.is_some();
-            let other_subject = session.subject != clips.subject && !recording;
-            if !session.is_running() || other_subject || !(recording || keep.is_some()) {
+            // A recording that has begun stays as it is until its end.
+            let other = session.subject != clips.subject || session.style != clips.style();
+            if !session.is_running() || (other && !recording) || !(recording || keep.is_some()) {
                 self.close();
             } else if session.keep != keep {
                 session.keep = keep;
@@ -153,7 +162,7 @@ impl Recorder {
             }
         }
         if self.session.is_none() && keep.is_some() {
-            self.open(clips.subject.clone(), keep);
+            self.open(clips, keep);
         }
     }
 
@@ -170,12 +179,13 @@ impl Recorder {
         // A new session begins with its very first picture.
         let mut at = clock::now();
         if self.session.is_none() {
-            self.open(clips.subject.clone(), None);
+            self.open(clips, None);
             at = 0;
         }
         if let Some(session) = &mut self.session {
             session.recording = Some(Instant::now());
-            session.feed.send(Input::Record { folder: clips.folder(), at });
+            let goal = Goal { folder: clips.folder(), video_type: clips.video_type };
+            session.feed.send(Input::Record { goal, at });
         }
     }
 
@@ -191,7 +201,8 @@ impl Recorder {
     /// Saves the last moments.
     pub fn save_last(&mut self, clips: &Clips) {
         if let Some(session) = self.session.as_ref().filter(|session| session.keep.is_some()) {
-            session.feed.send(Input::SaveLast { folder: clips.folder(), at: clock::now() });
+            let goal = Goal { folder: clips.replay_folder(), video_type: clips.video_type };
+            session.feed.send(Input::SaveLast { goal, at: clock::now() });
         }
     }
 
@@ -200,8 +211,8 @@ impl Recorder {
         self.running().find(|s| s.subject == Subject::Viewer).map(|session| session.feed.clone())
     }
 
-    /// Where to send the person's voice while anything is being recorded.
-    pub fn voice(&self) -> Option<Feed> {
+    /// Where to send the voices while anything is being recorded.
+    pub fn voices(&self) -> Option<Feed> {
         self.running().next().map(|session| session.feed.clone())
     }
 
@@ -225,19 +236,22 @@ impl Recorder {
         events
     }
 
-    fn open(&mut self, subject: Subject, keep: Option<i64>) {
+    fn open(&mut self, clips: &Clips, keep: Option<i64>) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (inbox, messages) = channel();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let feed = Feed { id, pool: Arc::default(), inbox };
+        let (subject, style) = (clips.subject.clone(), clips.style());
         let (for_thread, of) = (feed.clone(), subject.clone());
         let (events, wake) = (self.events.clone(), self.wake.clone());
         let thread = thread::Builder::new()
             .name("clips".into())
-            .spawn(move || Worker::new(&of, keep, events, wake).run(&of, for_thread, &messages))
+            .spawn(move || {
+                Worker::new(&of, style, keep, events, wake).run(&of, for_thread, &messages)
+            })
             .expect("Windows could not start a thread");
         let thread = Some(thread);
-        self.session = Some(Session { subject, keep, recording: None, feed, thread });
+        self.session = Some(Session { subject, style, keep, recording: None, feed, thread });
     }
 
     fn close(&mut self) {
@@ -274,15 +288,19 @@ impl Session {
 
 /// A recording that has been asked for.
 struct Recording {
-    folder: PathBuf,
+    goal: Goal,
     from: i64,
     until: Option<i64>,
     /// The file, once there is a picture it can begin with.
     file: Option<(PathBuf, ClipFile)>,
+    /// Whether a picture that stands alone was asked for, because the file has to begin with one.
+    asked: bool,
 }
 
 struct Worker {
     label: String,
+    style: Style,
+    pace: Pace,
     keep: Option<i64>,
     events: Events,
     wake: Wake,
@@ -297,7 +315,7 @@ struct Worker {
     key_wanted: bool,
     sound: Mix,
     recording: Option<Recording>,
-    save: Option<(PathBuf, i64)>,
+    save: Option<(Goal, i64)>,
     jobs: Vec<JoinHandle<()>>,
     /// When this last had a look around.
     awake: i64,
@@ -306,9 +324,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(subject: &Subject, keep: Option<i64>, events: Events, wake: Wake) -> Self {
+    fn new(subject: &Subject, style: Style, keep: Option<i64>, events: Events, wake: Wake) -> Self {
         Self {
             label: clips::label(subject),
+            style,
+            pace: Pace::new(style.fps),
             keep,
             events,
             wake,
@@ -370,18 +390,21 @@ impl Worker {
             self.look_around(clock::now())?;
             match next {
                 Ok(Input::Picture(frame)) if frame.time < self.since => {}
-                Ok(Input::Sound(time, _) | Input::Voice(time, _)) if time < self.since => {}
+                Ok(Input::Sound(time, _) | Input::Voice(_, time, _)) if time < self.since => {}
                 Ok(Input::Picture(frame)) => {
                     // Never backwards, even if an old picture was used again in the meantime.
                     let time = frame.time.max(self.last + SECOND / 250);
-                    self.encode(&frame, time)?;
+                    if self.pace.is_due(time) {
+                        self.pace.take(time);
+                        self.encode(&frame, time)?;
+                    }
                     self.newest = Some(frame);
                 }
                 Ok(Input::Sound(time, sound)) => self.sound.push(time, &sound),
-                Ok(Input::Voice(time, sound)) => self.sound.push_voice(time, &sound),
-                Ok(Input::Record { folder, at }) => {
-                    self.key_wanted = true;
-                    let recording = Recording { folder, from: at, until: None, file: None };
+                Ok(Input::Voice(voice, time, sound)) => self.sound.push_voice(voice, time, &sound),
+                Ok(Input::Record { goal, at }) => {
+                    let recording =
+                        Recording { goal, from: at, until: None, file: None, asked: false };
                     self.recording = Some(recording);
                 }
                 Ok(Input::Stop { at }) => {
@@ -389,7 +412,7 @@ impl Worker {
                         recording.until.get_or_insert(at);
                     }
                 }
-                Ok(Input::SaveLast { folder, at }) => self.save = Some((folder, at)),
+                Ok(Input::SaveLast { goal, at }) => self.save = Some((goal, at)),
                 Ok(Input::Keep(keep)) => self.keep = keep,
                 Ok(Input::Ended(Ok(End::Asked))) => {}
                 Ok(Input::Ended(Ok(End::Gone))) => {
@@ -460,8 +483,8 @@ impl Worker {
         if let Some(until) = until.filter(|until| now >= until + SOUND_COMES_WITHIN) {
             self.end_recording(until)?;
         }
-        if let Some((folder, at)) = self.save.take_if(|(_, at)| now >= *at + SOUND_COMES_WITHIN) {
-            self.save_last(folder, at);
+        if let Some((goal, at)) = self.save.take_if(|(_, at)| now >= *at + SOUND_COMES_WITHIN) {
+            self.save_last(goal, at);
         }
 
         let oldest = now - self.keep.unwrap_or(0) - SECOND;
@@ -486,10 +509,15 @@ impl Worker {
             return Ok(());
         }
         if self.encoder.is_none() {
-            self.encoder = Some((Encoder::open(frame.size)?, frame.size));
+            self.encoder = Some((Encoder::open(frame.size, self.style)?, frame.size));
         }
         let Some((encoder, _)) = &mut self.encoder else { return Ok(()) };
-        let key = std::mem::take(&mut self.key_wanted);
+        let mut key = std::mem::take(&mut self.key_wanted);
+        // Pictures from before the start can still come in, and would be too early for the file.
+        if let Some(recording) = self.recording.as_mut().filter(|r| !r.asked && time >= r.from) {
+            recording.asked = true;
+            key = true;
+        }
         let done = encoder.encode(&frame.data, time, key)?;
         self.last = time;
         for packet in done {
@@ -513,7 +541,7 @@ impl Worker {
             return Ok(());
         }
         if recording.file.is_none() && packet.key && packet.time >= recording.from {
-            match create(&recording.folder, &self.label, kind, packet.time) {
+            match create(&recording.goal, &self.label, kind, packet.time) {
                 Ok(file) => recording.file = Some(file),
                 Err(problem) => {
                     self.recording = None;
@@ -561,7 +589,7 @@ impl Worker {
     }
 
     /// Writes the last moments before `at` into a file.
-    fn save_last(&mut self, folder: PathBuf, at: i64) {
+    fn save_last(&mut self, goal: Goal, at: i64) {
         let wanted = at - self.keep.unwrap_or(0);
         let keys = || self.packets.iter().enumerate().filter(|(_, packet)| packet.key);
         let begin = keys().rfind(|(_, packet)| packet.time <= wanted).or_else(|| keys().next());
@@ -580,7 +608,7 @@ impl Worker {
         let (label, kind) = (self.label.clone(), Kind(kind));
         self.finish_later(move || {
             let kind = kind;
-            let (path, mut file) = create(&folder, &label, &kind.0, start)?;
+            let (path, mut file) = create(&goal, &label, &kind.0, start)?;
             let write = || {
                 for (n, packet) in packets.iter().enumerate() {
                     file.picture(packet)?;
@@ -641,19 +669,18 @@ fn encoder_type(encoder: &Option<(Encoder, (u32, u32))>, key: &Packet) -> Result
 
 /// Begins a file with a name that is not taken yet.
 fn create(
-    folder: &Path,
+    goal: &Goal,
     label: &str,
     kind: &IMFMediaType,
     start: i64,
 ) -> std::result::Result<(PathBuf, ClipFile), String> {
-    std::fs::create_dir_all(folder).map_err(|error| cannot_save(&error.to_string()))?;
-    let path = clips::free_name(folder, label);
-    let file =
-        ClipFile::create(&path, kind, start).map_err(|error| cannot_save(&error.message()))?;
-    Ok((path, file))
+    std::fs::create_dir_all(&goal.folder).map_err(|error| cannot_save(&error.to_string()))?;
+    let path = clips::free_name(&goal.folder, label, goal.video_type);
+    let file = ClipFile::create(&path, goal.video_type, kind, start);
+    Ok((path, file.map_err(|error| cannot_save(&error.message()))?))
 }
 
-fn cannot_save(problem: &str) -> String {
+pub fn cannot_save(problem: &str) -> String {
     format!("The clip can't be saved: {}", problem.trim_end_matches(['.', '\r', '\n']))
 }
 
@@ -662,15 +689,18 @@ fn start_sources(subject: &Subject, feed: &Feed, quit: &Arc<AtomicBool>) -> Vec<
     let sounds = match subject {
         Subject::Viewer => return Vec::new(),
         Subject::Screen(_) => Sounds::Everything,
-        Subject::Window(window) => Sounds::Program(window.process()),
+        Subject::Window(window) => Sounds::Process(window.process()),
     };
     let (pictures, of, stop) = (feed.clone(), subject.clone(), quit.clone());
     let picture = thread::spawn(move || {
-        let end = capture::run(&of, &pictures.pool, &stop, |frame| pictures.picture(frame));
+        let end = capture::run(&of, &pictures.pool, Shape::Kept, &stop, |frame| {
+            pictures.picture(frame);
+        });
         pictures.send(Input::Ended(end));
     });
     let (listener, stop) = (feed.listener(), quit.clone());
-    let sound = thread::spawn(move || pc_sound::listen(sounds, listener, &stop));
+    let sound =
+        thread::spawn(move || pc_sound::listen(sounds, listener, &stop, &AtomicBool::new(false)));
     vec![picture, sound]
 }
 
@@ -681,7 +711,10 @@ mod tests {
 
     use super::*;
     use crate::audio::RATE;
+    use crate::clips::Quality;
     use crate::encoder::tests::{picture, turn};
+
+    use std::path::Path;
 
     const SIZE: (u32, u32) = (640, 360);
     const MS: i64 = SECOND / 1000;
@@ -691,7 +724,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            let name = format!("arisuviewer-{name}-{}", std::process::id());
+            let name = format!("arisurecord-{name}-{}", std::process::id());
             Self(std::env::temp_dir().join(name))
         }
     }
@@ -815,7 +848,7 @@ mod tests {
 
     /// Talks into a made-up microphone: one long tone, `from` until `to`.
     fn talk(feed: &Feed, from: i64, to: i64) {
-        let mut voice = feed.voice_listener();
+        let mut voice = feed.voice_listener(1);
         for time in (from..to).step_by(10 * MS as usize) {
             while clock::now() < time + 10 * MS {
                 thread::sleep(Duration::from_millis(1));
@@ -838,7 +871,7 @@ mod tests {
     fn saved(recorder: &mut Recorder) -> Content {
         match wait_for(recorder) {
             Event::Saved(path) => {
-                assert!(path.file_name().unwrap().to_string_lossy().starts_with("Arisuviewer 20"));
+                assert!(path.file_name().unwrap().to_string_lossy().starts_with("Arisurecord 20"));
                 Content::of(&path)
             }
             other => panic!("{other:?}"),
@@ -847,10 +880,14 @@ mod tests {
 
     /// The picture turns white at the same moment as the beep begins.
     fn check_sync(content: &Content) {
+        assert!(sound_after_picture(content).abs() < 5 * MS);
+    }
+
+    fn sound_after_picture(content: &Content) -> i64 {
         let white = content.pictures.iter().find(|(_, bright)| *bright > 180).unwrap().0;
         let apart = content.first_sound() - white;
         println!("the sound comes {:.1} ms after the picture", apart as f32 / MS as f32);
-        assert!(apart.abs() < 5 * MS, "{} ms apart", apart / MS);
+        apart
     }
 
     #[test]
@@ -883,6 +920,38 @@ mod tests {
         assert!(recorder.viewer().is_none());
     }
 
+    /// Every kind of file has the same in it, at the same time.
+    #[test]
+    fn records_other_kinds_of_files() {
+        let _turn = turn();
+        for (video_type, fps) in [(VideoType::Mkv, 60), (VideoType::Mov, 60), (VideoType::Mkv, 30)]
+        {
+            let folder = Folder::new(video_type.extension());
+            let clips =
+                Clips { folder: Some(folder.0.clone()), video_type, fps, ..Clips::default() };
+            let mut recorder = Recorder::new(|| ());
+            recorder.start(&clips);
+            play(&recorder.viewer().unwrap(), clock::now(), 2600 * MS);
+            recorder.stop();
+            let Event::Saved(path) = wait_for(&mut recorder) else { panic!() };
+            assert_eq!(path.extension().unwrap(), video_type.extension());
+            let content = Content::of(&path);
+            let expected = 2600 * fps as usize / 1000;
+            let count = content.pictures.len();
+            println!("{} at {fps}: {count} pictures", video_type.name());
+            assert!((expected - expected / 25..=expected + 8).contains(&count), "{count}");
+            assert!((2500 * MS..=2700 * MS).contains(&content.length), "{}", content.length / MS);
+            // With fewer pictures, the first white one can come one picture later.
+            let latest = if fps == 30 { SECOND / 60 + 5 * MS } else { 5 * MS };
+            assert!((-latest..5 * MS).contains(&sound_after_picture(&content)));
+            let start = std::fs::read(&path).unwrap();
+            match video_type {
+                VideoType::Mkv => assert_eq!(start[..4], [0x1A, 0x45, 0xDF, 0xA3]),
+                _ => assert_eq!(&start[4..12], b"ftypqt  "),
+            }
+        }
+    }
+
     #[test]
     fn voice_is_in_the_clip_when_it_was_spoken() {
         let _turn = turn();
@@ -890,7 +959,7 @@ mod tests {
         let clips = Clips { folder: Some(folder.0.clone()), ..Clips::default() };
         let mut recorder = Recorder::new(|| ());
         recorder.start(&clips);
-        let (game, voice) = (recorder.viewer().unwrap(), recorder.voice().unwrap());
+        let (game, voice) = (recorder.viewer().unwrap(), recorder.voices().unwrap());
         let start = clock::now();
         // The microphone is switched on halfway, and off again before the end.
         let speaker = thread::spawn(move || talk(&voice, start + 703 * MS, start + 1503 * MS));
@@ -938,6 +1007,19 @@ mod tests {
         assert!((1100 * MS..=1300 * MS).contains(&content.length), "{}", content.length / MS);
         check_sync(&content);
 
+        // Replays can have a folder of their own.
+        clips.replay_folder = Some(folder.0.join("Replays"));
+        recorder.save_last(&clips);
+        play(&feed, clock::now(), 300 * MS);
+        let Event::Saved(path) = wait_for(&mut recorder) else { panic!() };
+        assert_eq!(path.parent(), clips.replay_folder.as_deref());
+
+        // Another quality needs another encoder, so what was kept is gone.
+        let before = recorder.viewer().unwrap().id;
+        clips.quality = Quality::High;
+        recorder.refresh(&clips);
+        assert_ne!(recorder.session.as_ref().unwrap().feed.id, before);
+
         clips.keep = false;
         recorder.refresh(&clips);
         recorder.save_last(&clips);
@@ -964,12 +1046,18 @@ mod tests {
         let folder = Folder::new("sleep");
         let events = Events::default();
         let keep = Some(30 * SECOND);
-        let mut worker = Worker::new(&Subject::Viewer, keep, events.clone(), Arc::new(|| ()));
+        let mut worker =
+            Worker::new(&Subject::Viewer, Style::default(), keep, events.clone(), Arc::new(|| ()));
         let pool = Arc::<Pool>::default();
         let began = clock::now();
         let from = began;
-        worker.recording =
-            Some(Recording { folder: folder.0.clone(), from, until: None, file: None });
+        worker.recording = Some(Recording {
+            goal: Goal { folder: folder.0.clone(), video_type: VideoType::Mp4 },
+            from,
+            until: None,
+            file: None,
+            asked: false,
+        });
         for i in 0..60 {
             let mut frame = pool.frame(SIZE, began + i * SECOND / 60).unwrap();
             frame.data.extend(picture(SIZE.0, SIZE.1, i as usize));

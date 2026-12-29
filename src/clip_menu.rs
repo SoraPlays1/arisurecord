@@ -1,12 +1,10 @@
-//! The Clips menu: what to record, when, and where the files go.
+//! The menu for choosing what goes into clips.
 
 use std::time::Duration;
 
-use eframe::egui::{self, Button, RichText};
+use eframe::egui;
 
 use crate::capture::{Screen, Subject, Window};
-use crate::clips::Clips;
-use crate::hotkeys;
 use crate::layout_menu::note;
 use crate::theme;
 
@@ -15,42 +13,25 @@ use crate::theme;
 pub struct Choices {
     pub screens: Vec<Screen>,
     pub windows: Vec<Window>,
-    /// How long the recording has been going on, if there is one.
-    pub recording: Option<Duration>,
-    /// Whether clips have the person's voice in them.
-    pub voice: bool,
+    /// Whether something is being recorded.
+    pub recording: bool,
+    /// The sounds that are added to clips.
+    pub voices: Vec<String>,
 }
 
-/// Something the menu cannot do by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Request {
-    Start,
-    Stop,
-    SaveLast,
-    ChooseFolder,
-    ShowFolder,
-}
-
-pub fn panel(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) -> Option<Request> {
+pub fn panel(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
     ui.set_max_width(330.0);
     let tallest = theme::menu_height(ui.ctx());
-    egui::ScrollArea::vertical()
-        .max_height(tallest)
-        .min_scrolled_height(tallest)
-        .show(ui, |ui| {
-            // Changing it halfway would put two different things into one clip.
-            ui.add_enabled_ui(choices.recording.is_none(), |ui| subjects(ui, clips, choices));
-            ui.separator();
-            let mut request = record(ui, choices.recording);
-            ui.separator();
-            request = last_moments(ui, clips).or(request);
-            ui.separator();
-            folder(ui, clips).or(request)
-        })
-        .inner
+    egui::ScrollArea::vertical().max_height(tallest).min_scrolled_height(tallest).show(ui, |ui| {
+        // Changing it halfway would put two different things into one clip.
+        ui.add_enabled_ui(!choices.recording, |ui| subjects(ui, subject, choices));
+        if choices.recording {
+            note(ui, "You can change this when the recording has ended.", false);
+        }
+    });
 }
 
-fn subjects(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) {
+fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
     theme::heading(ui, "What to record");
     // Long titles of web pages are cut short.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -60,14 +41,14 @@ fn subjects(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) {
             picked = Some(subject);
         }
     };
-    line(ui, clips.subject == Subject::Viewer, "Arisuviewer", Subject::Viewer);
+    line(ui, *subject == Subject::Viewer, "Arisurecord", Subject::Viewer);
     for screen in &choices.screens {
-        let subject = Subject::Screen(screen.device.clone());
-        line(ui, clips.subject == subject, &screen.name, subject);
+        let this = Subject::Screen(screen.device.clone());
+        line(ui, *subject == this, &screen.name, this);
     }
     ui.add_space(4.0);
     ui.label("Or one window:");
-    let chosen = match &clips.subject {
+    let chosen = match &*subject {
         Subject::Window(window) => Some(window),
         _ => None,
     };
@@ -85,72 +66,30 @@ fn subjects(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) {
             }
         });
     if let Some(picked) = picked {
-        clips.subject = picked;
+        *subject = picked;
     }
     ui.style_mut().wrap_mode = None;
-    let help = match clips.subject {
+    let help = match subject {
         Subject::Viewer => {
-            "The game and its sound, with your camera, layout and pictures, but without the menus."
+            "What Arisurecord shows and its sound, with your camera, layout and pictures, but \
+             without the menus."
         }
         Subject::Screen(_) => "Everything you see on that screen and hear from this PC.",
         Subject::Window(_) => "Only that window, with only the sound of its program.",
     };
-    let voice = if choices.voice { "Your microphone is added." } else { "Your microphone is off." };
-    note(ui, &format!("{help} {voice}"), false);
-}
-
-fn record(ui: &mut egui::Ui, recording: Option<Duration>) -> Option<Request> {
-    theme::heading(ui, "Record");
-    let (text, request) = match recording {
-        None => ("Start recording (R)".to_owned(), Request::Start),
-        Some(length) => (format!("Stop and save, {} (R)", clock_text(length)), Request::Stop),
+    let voices = match choices.voices.as_slice() {
+        [] => "No other sounds are added.".into(),
+        [only] => format!("{only} is added."),
+        [first @ .., last] => format!("{} and {last} are added.", first.join(", ")),
     };
-    let clicked = ui.button(text).clicked();
-    note(ui, &format!("{} does the same in any program.", hotkeys::RECORD), false);
-    clicked.then_some(request)
-}
-
-fn last_moments(ui: &mut egui::Ui, clips: &mut Clips) -> Option<Request> {
-    theme::heading(ui, "Save what just happened");
-    ui.checkbox(&mut clips.keep, "Keep the last moments ready");
-    ui.add_enabled_ui(clips.keep, |ui| {
-        ui.horizontal(|ui| {
-            for seconds in Clips::LENGTHS {
-                let text = if seconds == 60 { "1 minute".into() } else { length_text(seconds) };
-                ui.selectable_value(&mut clips.seconds, seconds, text);
-            }
-        });
-        let text = format!("Save the last {} (C)", length_text(clips.seconds));
-        let clicked = ui.add(Button::new(text)).clicked();
-        let help = if clips.keep {
-            format!("{} does the same in any program.", hotkeys::SAVE_LAST)
-        } else {
-            "This records quietly all the time, but saves nothing until you say so.".into()
-        };
-        note(ui, &help, false);
-        clicked.then_some(Request::SaveLast)
-    })
-    .inner
-}
-
-fn folder(ui: &mut egui::Ui, clips: &Clips) -> Option<Request> {
-    theme::heading(ui, "Where clips are saved");
-    let folder = clips.folder();
-    ui.label(RichText::new(folder.to_string_lossy()).size(12.0));
-    ui.horizontal(|ui| {
-        if ui.button("Change folder…").clicked() {
-            return Some(Request::ChooseFolder);
-        }
-        ui.button("Open folder").clicked().then_some(Request::ShowFolder)
-    })
-    .inner
+    note(ui, &format!("{help} {voices}"), false);
 }
 
 /// Reads well after "the last".
 pub fn length_text(seconds: u32) -> String {
     match seconds {
         60 => "minute".into(),
-        120 => "2 minutes".into(),
+        _ if seconds > 60 => format!("{} minutes", seconds / 60),
         _ => format!("{seconds} seconds"),
     }
 }
@@ -171,19 +110,16 @@ mod tests {
     use super::*;
 
     /// Clicks everywhere in the menu, one spot at a time.
-    fn click_everywhere(start: &Clips, choices: &Choices) -> (Vec<Clips>, Vec<Request>) {
-        let (mut found, mut requests) = (Vec::new(), Vec::new());
+    fn click_everywhere(choices: &Choices) -> Vec<Subject> {
+        let mut found = Vec::new();
         for y in (4..640).step_by(6) {
-            for x in (10..330).step_by(20) {
+            for x in [40, 200] {
                 let ctx = egui::Context::default();
-                let mut clips = start.clone();
-                let mut request = None;
+                let mut subject = Subject::Viewer;
                 let mut frame = |events| {
                     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 800.0)));
                     let input = egui::RawInput { screen_rect, events, ..Default::default() };
-                    ctx.run_ui(input, |ui| request = panel(ui, &mut clips, choices).or(request))
-                        .textures_delta
-                        .clear();
+                    ctx.run_ui(input, |ui| panel(ui, &mut subject, choices)).textures_delta.clear();
                 };
                 let pos = pos2(x as f32, y as f32);
                 let button = |pressed| {
@@ -194,13 +130,12 @@ mod tests {
                 frame(vec![Event::PointerMoved(pos)]);
                 frame(vec![button(true)]);
                 frame(vec![button(false)]);
-                if clips != *start && !found.contains(&clips) {
-                    found.push(clips);
+                if !found.contains(&subject) {
+                    found.push(subject);
                 }
-                requests.extend(request.filter(|request| !requests.contains(request)));
             }
         }
-        (found, requests)
+        found
     }
 
     #[test]
@@ -211,34 +146,25 @@ mod tests {
             .map(|(i, title)| Window { handle: i as isize + 1, title: title.to_string() })
             .collect();
         let screens = crate::capture::screens();
-        let mut choices = Choices { screens, windows, recording: None, voice: true };
-        let start = Clips { keep: true, ..Clips::default() };
-        let (found, requests) = click_everywhere(&start, &choices);
+        let mut choices =
+            Choices { screens, windows, recording: false, voices: vec!["Microphone".into()] };
+        let found = click_everywhere(&choices);
         for window in &choices.windows {
-            assert!(found.iter().any(|c| c.subject == Subject::Window(window.clone())));
+            assert!(found.contains(&Subject::Window(window.clone())));
         }
         for screen in &choices.screens {
-            assert!(found.iter().any(|c| c.subject == Subject::Screen(screen.device.clone())));
-        }
-        assert!(found.iter().any(|clips| !clips.keep));
-        for seconds in [15, 60, 120] {
-            assert!(found.iter().any(|clips| clips.seconds == seconds), "{seconds}");
-        }
-        use Request::*;
-        for request in [Start, SaveLast, ChooseFolder, ShowFolder] {
-            assert!(requests.contains(&request), "{request:?}");
+            assert!(found.contains(&Subject::Screen(screen.device.clone())));
         }
 
         // What is being recorded stays as it is until the recording ends.
-        choices.recording = Some(Duration::from_secs(75));
-        let (found, requests) = click_everywhere(&start, &choices);
-        assert!(found.iter().all(|clips| clips.subject == Subject::Viewer));
-        assert!(requests.contains(&Stop) && !requests.contains(&Start));
+        choices.recording = true;
+        assert_eq!(click_everywhere(&choices), [Subject::Viewer]);
+    }
 
-        // Nothing can be saved while nothing is kept.
-        let (found, requests) = click_everywhere(&Clips::default(), &choices);
-        assert!(!requests.contains(&SaveLast));
-        assert!(found.iter().any(|clips| clips.keep));
+    #[test]
+    fn lengths_read_well() {
+        let texts = [15, 60, 120, 300].map(length_text);
+        assert_eq!(texts, ["15 seconds", "minute", "2 minutes", "5 minutes"]);
     }
 
     #[test]
