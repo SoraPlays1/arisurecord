@@ -56,13 +56,17 @@ The finished program is `target\release\arisurecord.exe`. It is a single file th
 
 ## Use it
 
-Move the mouse to see the controls. They lie at the bottom of the window as three playing cards, and hide again when the mouse rests, so friends in Discord only see the game:
+The controls lie at the bottom of the window as three playing cards:
 
 - **Picture:** what to show, the picture mode, your camera, layout and pictures, and the effects.
 - **Sound:** the game, your microphone, and everything else you hear. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel for its settings.
 - **Controls:** recording, the replay buffer, the library, the settings and full screen.
 
 In a narrow window you see one card at a time. Click a title to switch.
+
+Full screen shows nothing but the picture, also when you move the mouse. The keys below still work there. Press Esc to get the controls back.
+
+A very small window has no room for both, so there the controls lie on top of the picture and only show while you move the mouse.
 
 ### Keys
 
@@ -150,7 +154,9 @@ Click the microphone or the speaker of a sound to leave it out. You can do that 
 
 Click **Add a sound…** for another microphone or for a single program. To have only your friends without the rest of your PC, switch **Desktop** off and add **Discord**. A program appears in the list while it plays sound. To remove a sound, click its wheel, then **Remove**.
 
-Arisurecord only listens to your microphone while it records, while the replay buffer is on, and while you choose a microphone. The added sounds only go into clips. Arisurecord never plays them, so friends in Discord hear you through Discord alone.
+Arisurecord listens to your microphone the whole time it is open, so that the hearts always show how loud you are. What it hears is only kept while you record or while the replay buffer is on. Click the microphone to switch it off. A Bluetooth headset is different: its microphone makes everything sound like a telephone, so Arisurecord only listens to it while you make clips.
+
+The added sounds only go into clips. Arisurecord never plays them, so friends in Discord hear you through Discord alone.
 
 #### Record or save a replay
 
@@ -191,7 +197,7 @@ To edit a video from somewhere else on your PC, click **Edit another video…**.
 
 ### Show it in Discord
 
-In a call, choose **Share Your Screen**, pick the **Arisurecord** window rather than the whole screen, and leave sound sharing on.
+In a call, choose **Share Your Screen**, pick the **Arisurecord** window rather than the whole screen, and leave sound sharing on. Friends see the controls too. To show them only the game, use full screen.
 
 Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for them too. When Arisurecord shows a screen or a program instead of the card, they see it but do not hear it.
 
@@ -208,7 +214,7 @@ Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for
 | My model has a colored background | In VTube Studio, choose the **Color Picker** background and turn on **Transparent in capture**. |
 | The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
 | My friends are not in my clips | Watch the hearts next to **Desktop** while they speak. If it is switched off, click its speaker. |
-| My voice is not in my clips | Speak while you record and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
+| My voice is not in my clips | Speak and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
 | "Windows is blocking your microphone" | In Windows, open **Settings > Privacy & security > Microphone** and allow desktop apps to use it. |
 | My headset sounds worse while I record | Many Bluetooth headsets do that while their microphone is in use. Choose another microphone, or leave yours out. |
 | The game echoes in my clips | Your microphone hears your speakers. Wear headphones. |

@@ -5,10 +5,13 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_LOCATE_DEVNODE_NORMAL,
     CM_Locate_DevNodeW, CR_SUCCESS,
 };
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{
+    PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName,
+};
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROPTYPE,
 };
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
 };
@@ -39,6 +42,9 @@ pub struct Sound {
     pub name: String,
     pub id: String,
     pub container: Option<Container>,
+    /// Whether it is connected by Bluetooth. Such a headset plays everything in telephone quality for
+    /// as long as its microphone is in use.
+    pub bluetooth: bool,
 }
 
 /// How a chosen card is remembered between runs.
@@ -205,7 +211,8 @@ pub fn list_sounds() -> Result<Vec<Sound>> {
             let id = endpoint_id(&device)?;
             let name = endpoint_name(&device).unwrap_or_else(|_| "Unnamed sound input".into());
             let container = sound_container(&id);
-            sounds.push(Sound { name, id, container });
+            let bus = endpoint_text(&device, &PKEY_Device_EnumeratorName).unwrap_or_default();
+            sounds.push(Sound { name, id, container, bluetooth: is_bluetooth(&bus) });
         }
         Ok(sounds)
     }
@@ -216,12 +223,22 @@ pub fn endpoint_id(device: &IMMDevice) -> Result<String> {
 }
 
 pub fn endpoint_name(device: &IMMDevice) -> Result<String> {
+    endpoint_text(device, &PKEY_Device_FriendlyName)
+}
+
+fn endpoint_text(device: &IMMDevice, key: &PROPERTYKEY) -> Result<String> {
     unsafe {
-        let mut value = device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?;
-        let name = PropVariantToStringAlloc(&value).map(|text| take_string(text));
+        let mut value = device.OpenPropertyStore(STGM_READ)?.GetValue(key)?;
+        let text = PropVariantToStringAlloc(&value).map(|text| take_string(text));
         let _ = PropVariantClear(&mut value);
-        name
+        text
     }
+}
+
+/// `bus` is what Windows calls the way a device is connected, such as USB, or BTHHFENUM for the
+/// microphone of a Bluetooth headset.
+fn is_bluetooth(bus: &str) -> bool {
+    bus.to_ascii_uppercase().starts_with("BTH")
 }
 
 /// Copies a string Windows allocated, then frees it.
@@ -296,6 +313,12 @@ unsafe fn node_container(instance: PCWSTR) -> Option<Container> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bluetooth_is_recognised() {
+        assert!(["BTHHFENUM", "BthLEEnum"].into_iter().all(is_bluetooth));
+        assert!(!["USB", "HDAUDIO", "SWD", ""].into_iter().any(is_bluetooth));
+    }
+
     const USB2_PORT: &str = r"\\?\usb#vid_345f&pid_2131&mi_00#6&4f865a1&0&0000#{65e8773d}\global";
     const USB3_PORT: &str = r"\\?\usb#vid_345f&pid_2131&mi_00#6&2751f15c&0&0000#{65e8773d}\global";
     const WEBCAM: &str = r"\\?\usb#vid_2b89&pid_0001&mi_00#6&1&0&0000#{65e8773d}\global";
@@ -305,7 +328,7 @@ mod tests {
     }
 
     fn sound(name: &str, id: &str, container: Container) -> Sound {
-        Sound { name: name.into(), id: id.into(), container: Some(container) }
+        Sound { name: name.into(), id: id.into(), container: Some(container), bluetooth: false }
     }
 
     #[test]

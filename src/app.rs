@@ -45,15 +45,17 @@ use crate::update::{self, Failure, Updater};
 use crate::video::{self, Phase, Problem, Video};
 use crate::voices::{self, Source, Voice, Voices};
 
-/// How long the controls stay after the mouse stops.
+/// How long the controls stay after the mouse stops, where they lie on top of the picture.
 const CONTROLS_STAY: f32 = 2.5;
+/// How long full screen says how to leave it again.
+const FULL_SCREEN_HINT_STAYS: Duration = Duration::from_secs(4);
 /// How tall the controls are.
 const CONTROLS_HEIGHT: f32 = 182.0;
 /// A window that is less wide than this shows one card with controls at a time.
 const ROOM_FOR_ALL: f32 = 780.0;
-/// If less than this would be left of the picture, the controls lie on top of it instead.
+/// If less than this would be left of the picture, the controls have no place of their own.
 const LEAST_PICTURE: f32 = 180.0;
-/// How long a new version is announced before it only shows together with the controls.
+/// How long a new version is announced before it only shows while the mouse is in use.
 const OFFER_STAYS: Duration = Duration::from_secs(12);
 /// How long a new camera picture waits for the game's next one, so that one drawing shows both.
 const CAMERA_WAITS: Duration = Duration::from_millis(20);
@@ -181,6 +183,8 @@ pub struct App {
     played: Option<(Option<SoundChoice>, Option<Card>)>,
     menu_open: bool,
     controls_shown: bool,
+    /// Since when the window fills the screen.
+    full_since: Option<Instant>,
     /// The card that is shown when there is only room for one.
     tab: usize,
     /// The last saved position and size that can be used again.
@@ -266,6 +270,7 @@ impl App {
             clip_pace: Pace::default(),
             menu_open: false,
             controls_shown: false,
+            full_since: None,
             tab: 0,
             window,
             updater: Updater::start(exe, wake()),
@@ -524,8 +529,7 @@ impl App {
         self.clip_menu(ui);
         let settings = (Action::Settings, "Settings", false, "Video type, folders and keys");
         let library = (Action::Library, "Library", false, "Watch and edit your clips");
-        let full = if is_fullscreen(ui.ctx()) { "Leave full" } else { "Full screen" };
-        let full = (Action::FullScreen, full, false, "The same as a double-click");
+        let full = (Action::FullScreen, "Full screen", false, "The same as a double-click");
         row(ui, &[library, settings, full]);
         if let Some(action) = asked {
             self.act(&ui.ctx().clone(), action);
@@ -551,17 +555,18 @@ impl App {
         Suit::Heart.paint(painter, text.left_center() - vec2(10.0, 0.0), 10.0, color);
     }
 
-    /// Listens to the voices while they are needed, and tells about problems during a recording.
+    /// Listens to the voices, and tells about problems during a recording.
     fn refresh_voices(&mut self) {
         let problem = self.voices.refresh(voices::Around {
             feed: self.recorder.voices(),
+            recording: self.recorder.recording().is_some(),
             subject: &self.settings.clips.subject,
             captured: self.video.status().captured.as_ref(),
             card: self.sound_card.clone(),
             game: self.audio.status().input,
             visible: self.controls_shown,
         });
-        if let Some(problem) = problem.filter(|_| self.recorder.recording().is_some()) {
+        if let Some(problem) = problem {
             self.tell(ClipNews::Problem(problem.into()));
         }
     }
@@ -1132,27 +1137,29 @@ impl eframe::App for App {
             ctx.layer_id_at(ctx.pointer_latest_pos().unwrap_or_default()).is_some_and(|layer| {
                 ["controls", "update", "clip", "settings"].map(Id::unique).contains(&layer.id)
             });
-        // While something is being moved, the picture it is on must not change its size.
         let busy = self.menu_open || on_controls || self.held.is_some();
-        let wanted = !live || busy || idle < CONTROLS_STAY;
-        self.controls_shown = wanted;
-        let shown = Id::unique("controls shown");
-        let shown = ctx.animate_bool_with_time_and_easing(shown, wanted, 0.15, cubic_out);
+        // Whether the person is doing something here, and not just playing.
+        let active = !live || busy || idle < CONTROLS_STAY;
+        let full = is_fullscreen(&ctx);
+        let (stage, place) = share(area, full);
+        self.controls_shown = place == Place::Below || (place == Place::OnTop && active);
+        let shown = match place {
+            Place::Below => 1.0,
+            Place::OnTop => {
+                let id = Id::unique("controls shown");
+                ctx.animate_bool_with_time_and_easing(id, active, 0.15, cubic_out)
+            }
+            Place::Nowhere => 0.0,
+        };
         let controls = Rect::from_min_size(
             pos2(area.left(), area.bottom() - CONTROLS_HEIGHT * shown),
             vec2(area.width(), CONTROLS_HEIGHT),
         );
-        // The whole picture gets smaller, so everything on it stays in sight and can be moved.
-        let stage = if area.height() - CONTROLS_HEIGHT < LEAST_PICTURE {
-            area
-        } else {
-            fit(area.size(), area.with_max_y(controls.top()))
-        };
         ui.painter().rect_filled(area, 0.0, theme::NIGHT);
         ui.painter().rect_filled(stage, 0.0, Color32::BLACK);
         let mouse = ui.interact(area, Id::unique("picture"), Sense::click_and_drag());
         if mouse.double_clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(&ctx)));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
         let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
         let mut scene = self.arrange(stage, shape);
@@ -1177,8 +1184,8 @@ impl eframe::App for App {
             let below = middle + vec2(0.0, 10.0);
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
         } else if let Exhibit::Screen(device) = &self.settings.exhibit {
-            // Unlike the others this is no problem for some people, so it goes with the controls.
-            if wanted && capture::screen_of(self.handle).as_ref() == Some(device) {
+            // Unlike the others this is no problem for some people, so it goes away by itself.
+            if active && capture::screen_of(self.handle).as_ref() == Some(device) {
                 let text = "Arisurecord is on the screen it shows, so it shows itself again and \
                             again. Move it to another screen, or show a single program.";
                 notices_end =
@@ -1193,9 +1200,20 @@ impl eframe::App for App {
             notices_end = area.bottom() + 8.0;
         }
 
+        self.full_since = full.then(|| self.full_since.unwrap_or_else(Instant::now));
+        if let Some(since) = self.full_since {
+            let left = FULL_SCREEN_HINT_STAYS.saturating_sub(since.elapsed());
+            // Without a picture the person will want the controls, and nothing else would tell how.
+            if !live || !left.is_zero() {
+                let text = "Press Esc to leave full screen.";
+                let area = notice(&ctx, Id::unique("full"), notices_end, text, |_| ());
+                notices_end = area.bottom() + 8.0;
+                ctx.request_repaint_after(left.max(Duration::from_millis(100)));
+            }
+        }
         notices_end = self.show_clip_news(&ctx, notices_end);
         self.show_recording(&ctx);
-        self.update_notice(&ctx, notices_end, !wanted);
+        self.update_notice(&ctx, notices_end, !active);
         self.show_settings(&ctx);
         if shown > 0.0 {
             let now = Instant::now();
@@ -1212,9 +1230,9 @@ impl eframe::App for App {
         } else {
             self.menu_open = false;
             self.voices.hidden();
-            if is_fullscreen(&ctx) {
-                ctx.set_cursor_icon(CursorIcon::None);
-            }
+        }
+        if full && !active {
+            ctx.set_cursor_icon(CursorIcon::None);
         }
         if live && idle < CONTROLS_STAY {
             ctx.request_repaint_after(Duration::from_secs_f32(CONTROLS_STAY - idle + 0.05));
@@ -1316,6 +1334,28 @@ fn keep_usable_window(storage: &mut dyn eframe::Storage, last: &mut Option<Strin
         *last = Some(window);
     } else if let Some(window) = last {
         storage.set_string(WINDOW, window.clone());
+    }
+}
+
+/// Where the controls are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// They always show, below the picture.
+    Below,
+    /// They lie on top of the picture while the mouse is in use, as a very small window has no room.
+    OnTop,
+    /// Full screen shows nothing but the picture.
+    Nowhere,
+}
+
+/// Where the picture goes in the window, and the controls. Whatever the mouse does, the picture
+/// keeps its size.
+fn share(window: Rect, fullscreen: bool) -> (Rect, Place) {
+    let rest = window.with_max_y(window.bottom() - CONTROLS_HEIGHT);
+    match fullscreen {
+        true => (window, Place::Nowhere),
+        false if rest.height() < LEAST_PICTURE => (window, Place::OnTop),
+        false => (fit(window.size(), rest), Place::Below),
     }
 }
 
@@ -1511,6 +1551,23 @@ mod tests {
     }
 
     /// Both values are what eframe 0.38 really saved, before and after closing while minimised.
+    #[test]
+    fn controls_have_a_place_where_there_is_room() {
+        let window = |width, height| Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+        for size in [window(1280.0, 720.0), window(1920.0, 1009.0), window(640.0, 400.0)] {
+            let (stage, place) = share(size, false);
+            assert!(place == Place::Below && size.contains_rect(stage));
+            assert!(stage.bottom() <= size.bottom() - CONTROLS_HEIGHT, "nothing is covered");
+            // It is the whole window, only smaller.
+            assert!((stage.aspect_ratio() - size.aspect_ratio()).abs() < 0.01);
+        }
+        let screen = window(1920.0, 1080.0);
+        assert_eq!(share(screen, true), (screen, Place::Nowhere));
+        let smallest = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        assert_eq!(share(smallest, false), (smallest, Place::OnTop));
+        assert_eq!(share(smallest, true), (smallest, Place::Nowhere));
+    }
+
     #[test]
     fn closing_while_minimised_keeps_the_window_size() {
         let good = "(normal_geometry:(outer_position_pixels:Some((x:234.0,y:234.0)),scale_factor:1.0,inner_size_points:(x:1280.0,y:720.0)),fullscreen:false,maximized:true)";

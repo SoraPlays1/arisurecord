@@ -1,7 +1,8 @@
-//! Listens to the person's microphone, but only while a clip needs it.
+//! Listens to the person's microphone, so that they can always see how loud they are. What it hears
+//! goes nowhere until a clip needs it.
 //!
-//! An open microphone is more than a privacy question: a Bluetooth headset plays everything in
-//! telephone quality for as long as its microphone is in use.
+//! A Bluetooth headset plays everything in telephone quality for as long as its microphone is in
+//! use, so that one is only opened when it is needed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,18 +50,33 @@ impl Default for Settings {
 /// What to listen to now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
-    /// Whether anyone needs it at this moment.
+    /// Whether to listen at all.
     pub open: bool,
+    /// Whether more depends on it now than seeing how loud it is.
+    pub needed: bool,
     pub choice: SoundChoice,
     /// The card on screen and the sound input of the game, neither of which is a microphone.
     pub card: Option<Card>,
     pub game: Option<Sound>,
 }
 
+impl Wanted {
+    fn is_same_microphone(&self, other: &Self) -> bool {
+        *self == Self { needed: self.needed, ..other.clone() }
+    }
+
+    /// Whether listening to it is worth what it does to everything else.
+    fn allows(&self, sound: &Sound) -> bool {
+        self.needed || !sound.bluetooth
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
-    /// The microphone being listened to.
+    /// The microphone that was found.
     pub input: Option<Sound>,
+    /// Whether it is being listened to.
+    pub is_open: bool,
     pub problem: Option<Problem>,
 }
 
@@ -132,7 +148,8 @@ impl Microphone {
         Ok(Self { shared, nudge, thread: Some(thread) })
     }
 
-    /// Opens, changes or closes the microphone. Nothing happens if this is what it does already.
+    /// Opens, changes or closes the microphone. Nothing happens if this is what it does already. One
+    /// that is open stays open when it becomes needed, so the first words are not missed.
     pub fn want(&self, wanted: Wanted) {
         let mut now = self.shared.wanted.lock().unwrap();
         if *now != wanted {
@@ -192,12 +209,16 @@ fn run(shared: &Shared, nudge: &Event) {
     let mut open: Option<Open> = None;
     let mut check_at = Instant::now();
     let (mut silence, mut voice, mut gain) = (Vec::new(), Vec::new(), Gain::default());
+    let mut wanted = Wanted::default();
     while !shared.quit.load(Ordering::Acquire) {
         if shared.changed.swap(false, Ordering::AcqRel) {
-            open = None;
+            let new = shared.wanted.lock().unwrap().clone();
+            if !new.is_same_microphone(&wanted) {
+                open = None;
+            }
+            wanted = new;
             check_at = Instant::now();
         }
-        let wanted = shared.wanted.lock().unwrap().clone();
         if !wanted.open {
             publish(shared, Status::default());
             unsafe { WaitForSingleObject(nudge.0, INFINITE) };
@@ -208,13 +229,19 @@ fn run(shared: &Shared, nudge: &Event) {
             let preferred = preferred(&devices);
             let follows = wanted.choice == SoundChoice::Auto;
             open.take_if(|open| follows && open.preferred != preferred);
-            let mut problem = None;
+            open.take_if(|open| !wanted.allows(&open.input.sound));
+            let (mut found, mut problem) = (None, None);
             if open.is_none() {
-                match find(&devices, &wanted, &preferred) {
-                    Ok(input) => {
-                        open = Some(Open { input, preferred, opened: Instant::now(), heard: false })
-                    }
-                    Err(error) => problem = Some(error),
+                match find(&wanted, &preferred) {
+                    Some(sound) if !wanted.allows(&sound) => found = Some(sound),
+                    Some(sound) => match listen_to(&devices, sound) {
+                        Ok(input) => {
+                            let opened = Instant::now();
+                            open = Some(Open { input, preferred, opened, heard: false });
+                        }
+                        Err(error) => problem = Some(error),
+                    },
+                    None => problem = Some(Problem::NotFound),
                 }
             }
             if let Some(open) = &open {
@@ -224,8 +251,9 @@ fn run(shared: &Shared, nudge: &Event) {
                     problem = Some(Problem::Silent);
                 }
             }
-            let input = open.as_ref().map(|open| open.input.sound.clone());
-            publish(shared, Status { input, problem });
+            let is_open = open.is_some();
+            let input = open.as_ref().map(|open| open.input.sound.clone()).or(found);
+            publish(shared, Status { input, is_open, problem });
         }
 
         let mut events = vec![nudge.0];
@@ -273,11 +301,7 @@ fn preferred(devices: &IMMDeviceEnumerator) -> Vec<String> {
         .collect()
 }
 
-fn find(
-    devices: &IMMDeviceEnumerator,
-    wanted: &Wanted,
-    preferred: &[String],
-) -> std::result::Result<Input, Problem> {
+fn find(wanted: &Wanted, preferred: &[String]) -> Option<Sound> {
     let sounds = devices::list_sounds().unwrap_or_default();
     let found = devices::find_microphone(
         &wanted.choice,
@@ -286,7 +310,10 @@ fn find(
         wanted.game.as_ref(),
         &sounds,
     );
-    let sound = found.cloned().ok_or(Problem::NotFound)?;
+    found.cloned()
+}
+
+fn listen_to(devices: &IMMDeviceEnumerator, sound: Sound) -> std::result::Result<Input, Problem> {
     Input::open(devices, sound).map_err(|error| match error.code() {
         E_ACCESSDENIED => Problem::NotAllowed,
         _ => Problem::Other,
@@ -320,6 +347,23 @@ mod tests {
         assert_eq!(centered([0.0, 0.5, 0.0, 0.0, 0.0, 0.25]), [0.5, 0.5, 0.0, 0.0, 0.25, 0.25]);
     }
 
+    #[test]
+    fn stays_open_when_a_clip_begins() {
+        let quiet = Wanted { open: true, ..Wanted::default() };
+        let clip = Wanted { needed: true, ..quiet.clone() };
+        assert!(clip.is_same_microphone(&quiet) && quiet.is_same_microphone(&clip));
+        assert!(!clip.is_same_microphone(&Wanted::default()), "it is switched off");
+        let other = SoundChoice::Input { name: "Mic".into(), id: "mic".into() };
+        assert!(!Wanted { choice: other, ..clip.clone() }.is_same_microphone(&quiet));
+
+        let usual =
+            Sound { name: "Mic".into(), id: "mic".into(), container: None, bluetooth: false };
+        let headset = Sound { bluetooth: true, ..usual.clone() };
+        assert!(quiet.allows(&usual) && clip.allows(&usual));
+        assert!(!quiet.allows(&headset), "everything would sound like a telephone");
+        assert!(clip.allows(&headset));
+    }
+
     /// Listens to the real microphone for a moment. Only its loudness is looked at.
     #[test]
     #[ignore = "needs a microphone"]
@@ -335,7 +379,10 @@ mod tests {
         let wanted = |open| Wanted { open, ..Wanted::default() };
         let asked = crate::clock::now();
         microphone.want(wanted(true));
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
+        // A clip begins, and nothing may be missing from then on.
+        microphone.want(Wanted { needed: true, ..wanted(true) });
+        std::thread::sleep(Duration::from_secs(1));
         let status = microphone.status();
         println!("{status:?}, peak {}", microphone.peak());
         let pieces = std::mem::take(&mut *heard.lock().unwrap());
@@ -343,6 +390,9 @@ mod tests {
         let frames: usize = pieces.iter().map(|(_, frames)| frames).sum();
         let span = pieces.last().unwrap().0 - pieces[0].0;
         println!("first sound after {first} ms, {frames} frames in {} ms", span / 10_000);
+        let gap = pieces.windows(2).map(|two| two[1].0 - two[0].0).max().unwrap() / 10_000;
+        println!("at most {gap} ms from one piece to the next");
+        assert!(status.is_open && gap < 60, "{gap}");
         microphone.want(wanted(false));
         std::thread::sleep(Duration::from_millis(200));
         heard.lock().unwrap().clear();

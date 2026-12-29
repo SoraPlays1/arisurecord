@@ -143,7 +143,29 @@ struct Line {
     level: Level,
     /// Whether its menu is open. The person would then like to see that it works.
     trying: bool,
-    problem: Option<Problem>,
+    /// What the person was told during this recording.
+    told: Option<Problem>,
+}
+
+impl Line {
+    /// What the microphone should do. It listens all the time, so that its hearts always light up.
+    /// `clip` is whether something is being recorded or kept ready.
+    fn wanted(&self, choice: &SoundChoice, clip: bool, around: &Around) -> microphone::Wanted {
+        microphone::Wanted {
+            open: self.voice.on,
+            needed: clip || self.trying,
+            choice: choice.clone(),
+            card: around.card.clone(),
+            game: around.game.clone(),
+        }
+    }
+
+    fn peak(&self) -> f32 {
+        match &self.ear {
+            Ear::Microphone(microphone) => microphone.peak(),
+            Ear::Pc(ear) => ear.peak(),
+        }
+    }
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -169,6 +191,8 @@ struct Playing {
 pub struct Around<'a> {
     /// The clip session that is running, if there is one.
     pub feed: Option<Feed>,
+    /// Whether the person is recording. That is when they have to know about problems.
+    pub recording: bool,
     pub subject: &'a Subject,
     /// What the viewer shows in place of the card.
     pub captured: Option<&'a Subject>,
@@ -210,7 +234,7 @@ impl Voices {
         };
         let (id, level) = (self.next, Level::default());
         self.next += 1;
-        self.lines.push(Line { id, voice, ear, level, trying: false, problem: None });
+        self.lines.push(Line { id, voice, ear, level, trying: false, told: None });
         // The new one has to be told where to send what it hears.
         self.session = None;
         Ok(())
@@ -249,7 +273,8 @@ impl Voices {
         sounds(source, &self.clip, desktop)
     }
 
-    /// Listens to what is needed now, and to nothing else. Returns a problem that has just come up.
+    /// Listens to what is needed now, and to nothing else. Returns a problem that the person has to
+    /// know about for their recording, once.
     pub fn refresh(&mut self, around: Around) -> Option<&'static str> {
         if self.clip.subject != *around.subject || self.clip.captured.as_ref() != around.captured {
             self.clip = Clip::new(around.subject.clone(), around.captured.cloned());
@@ -262,21 +287,20 @@ impl Voices {
         let mut news = None;
         for (line, sounds) in self.lines.iter_mut().zip(wanted) {
             let listener = || around.feed.as_ref().map(|feed| feed.voice_listener(line.id));
+            let wanted = match &line.voice.source {
+                Source::Microphone(choice) => line.wanted(choice, session.is_some(), &around),
+                _ => microphone::Wanted::default(),
+            };
             match (&mut line.ear, &line.voice.source) {
                 (Ear::Microphone(microphone), Source::Microphone(choice)) => {
                     if is_new {
                         microphone.listen(listener());
                     }
                     microphone.set_volume(line.voice.volume);
-                    microphone.want(microphone::Wanted {
-                        open: line.voice.on && (session.is_some() || line.trying),
-                        choice: choice.clone(),
-                        card: around.card.clone(),
-                        game: around.game.clone(),
-                    });
-                    let problem = microphone.status().problem;
-                    if problem != line.problem {
-                        line.problem = problem;
+                    microphone.want(wanted);
+                    let problem = microphone.status().problem.filter(|_| around.recording);
+                    if problem != line.told {
+                        line.told = problem;
                         // Not everyone has a microphone or speaks all the time, and they know.
                         news = news.or(problem.filter(|problem| match problem {
                             Problem::NotFound => *choice != SoundChoice::Auto,
@@ -305,17 +329,17 @@ impl Voices {
     /// Looks how loud they are now.
     pub fn measure(&mut self, now: Instant) {
         for line in &mut self.lines {
-            let peak = match &line.ear {
-                Ear::Microphone(microphone) => microphone.peak(),
-                Ear::Pc(ear) => ear.peak(),
-            };
-            line.level.update(peak, now);
+            line.level.update(line.peak(), now);
         }
     }
 
-    /// Nobody can have a menu open while the controls are hidden.
+    /// Nobody can have a menu open while the controls are hidden. How loud it was in the meantime
+    /// does not matter when they are back.
     pub fn hidden(&mut self) {
-        self.lines.iter_mut().for_each(|line| line.trying = false);
+        for line in &mut self.lines {
+            line.trying = false;
+            line.peak();
+        }
     }
 
     /// Shows one of them. `inputs` are all sound inputs, and `game` is the one the game comes from.
@@ -328,18 +352,18 @@ impl Voices {
     ) {
         let sounds = self.sounds(&self.lines[index].voice.source);
         let line = &mut self.lines[index];
-        let (input, problem) = match &line.ear {
-            Ear::Microphone(microphone) => {
-                let status = microphone.status();
-                (status.input, status.problem)
-            }
-            Ear::Pc(_) => (None, None),
+        let microphone = match &line.ear {
+            Ear::Microphone(microphone) => microphone.status(),
+            Ear::Pc(_) => microphone::Status::default(),
         };
+        let problem = microphone.problem;
         let about = match (&line.ear, &line.voice.source, sounds) {
             _ if !line.voice.on => "Not in your clips",
-            (Ear::Microphone(_), ..) => {
-                input.as_ref().map_or("Only listens while you make clips", |input| &input.name)
-            }
+            (Ear::Microphone(_), ..) => match &microphone.input {
+                Some(input) if microphone.is_open => &input.name,
+                Some(_) => "Bluetooth: only listens while you make clips",
+                None => "Starting…",
+            },
             (_, _, Err(why)) => why,
             (_, Source::Desktop, _) => "Discord and everything else you hear",
             (_, Source::Exhibit, _) => "Plays by itself, this is for clips",
@@ -557,6 +581,33 @@ mod tests {
         screen.subject = Subject::Viewer;
         assert_eq!(sounds(&Source::Exhibit, &screen, true), Ok(Sounds::EverythingBut(own)));
         assert!(sounds(&Source::Desktop, &screen, true).is_err());
+    }
+
+    #[test]
+    fn the_microphone_always_listens() {
+        let mut voices = Voices::start(Voice::usual(), || ()).unwrap();
+        let around = Around {
+            feed: None,
+            recording: false,
+            subject: &Subject::Viewer,
+            captured: None,
+            card: None,
+            game: None,
+            visible: false,
+        };
+        let line = &mut voices.lines[1];
+        let wanted = |line: &Line, clip| {
+            let wanted = line.wanted(&SoundChoice::Auto, clip, &around);
+            (wanted.open, wanted.needed)
+        };
+        assert_eq!(wanted(line, false), (true, false), "also without a clip");
+        assert_eq!(wanted(line, true), (true, true));
+        line.trying = true;
+        assert_eq!(wanted(line, false), (true, true));
+        line.voice.on = false;
+        assert!(!wanted(line, true).0, "it is switched off");
+        voices.hidden();
+        assert!(!voices.lines[1].trying);
     }
 
     #[test]

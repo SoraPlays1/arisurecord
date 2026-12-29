@@ -32,6 +32,8 @@ if ($Publish) {
 Invoke-Checked { cargo test --lib }
 Invoke-Checked { cargo build --release --locked --bin arisurecord }
 New-Item -ItemType Directory -Force dist | Out-Null
+# Windows lets a running program be renamed, but not overwritten. The app removes the old one later.
+if (Test-Path dist\Arisurecord.exe) { Move-Item dist\Arisurecord.exe dist\Arisurecord.exe.old -Force }
 Copy-Item (Join-Path $project.target_directory 'release\arisurecord.exe') dist\Arisurecord.exe
 $file = Get-Item dist\Arisurecord.exe
 $details = [ordered]@{ version = $version; size = $file.Length; sha256 = (Get-FileHash $file -Algorithm SHA256).Hash }
