@@ -250,7 +250,8 @@ pub fn choose(layout: &mut Layout, picture: Option<&Path>) {
     layout.use_opening(Opening::Automatic);
 }
 
-fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
+/// A small line of help, or of trouble.
+pub fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
     let color = if warning { Color32::from_rgb(255, 190, 90) } else { Color32::GRAY };
     ui.label(RichText::new(text).size(12.0).color(color));
 }

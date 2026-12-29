@@ -48,6 +48,14 @@ _Avoid_: Position, anchor
 A picture the user puts on top of everything else in the Viewer, such as a logo or a drawing. The user decides where it goes and how large it is. The app's menu simply calls it a picture, because the user does too.
 _Avoid_: Overlay, image, source, widget
 
+**Clip**:
+A video file with sound that the user keeps of a Subject. It is either recorded from start to stop, or saved afterwards from the last moments. A Clip of the Viewer never shows the app's own menus.
+_Avoid_: Recording, capture, replay, VOD
+
+**Subject**:
+What a Clip shows and lets people hear: the Viewer, a whole screen, or one window of another program.
+_Avoid_: Source, target, input
+
 **Share**:
-Showing the Viewer to other people in a Discord call. It is not recording and not a public broadcast.
+Showing the Viewer to other people in a Discord call. It is not a Clip and not a public broadcast.
 _Avoid_: Stream, broadcast, go live

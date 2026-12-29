@@ -11,9 +11,10 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Can sharpen the picture, change its colors, or make it look like an old TV
 - Shows your webcam or VTube Studio model with the game, and fits the game into your own stream layout
 - Lets you put your own pictures on the screen, such as a logo or a drawing
+- Records clips with sound, of the game, a whole screen or any window
 - Updates itself with one click
 
-It does not record, and it does not broadcast to Twitch or YouTube.
+It does not broadcast to Twitch or YouTube.
 
 ## Run it
 
@@ -47,7 +48,7 @@ The finished program is `target\release\arisuviewer.exe`. It is a single file th
 
 ## Use it
 
-Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, layout, mute, volume and full screen.
+Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, layout, clips, record, mute, volume and full screen.
 
 | Key | Action |
 |---|---|
@@ -55,6 +56,10 @@ Move the mouse to see the controls. From left to right they choose the card, the
 | Esc | Leave full screen |
 | M | Mute |
 | E | Effects on or off |
+| R | Start recording, or stop and save |
+| C | Save what just happened |
+| Ctrl+Shift+F9 | The same as R, while you are in any program |
+| Ctrl+Shift+F10 | The same as C, while you are in any program |
 
 ### Change how the picture looks
 
@@ -91,6 +96,23 @@ You can add as many pictures as you like. Untick one to hide it, and tick it to 
 
 A PNG keeps its see-through parts, and the mouse reaches through them to what is behind. A see-through PNG of 1920 × 1080, such as a frame, covers the whole screen from the start.
 
+### Make clips
+
+Click **Clips** and choose what to record:
+
+- **Arisuviewer:** the game with your camera, layout and pictures, but without the menus. The sound is the game's, even while you have it muted.
+- **A screen:** everything you see on it, with everything your PC plays, including your friends' voices in Discord.
+- **A window**, such as your browser: only that window, with only the sound of its program.
+
+Your microphone is not recorded.
+
+There are two ways to make a clip, and you can use both:
+
+- **Record:** press R to start, and R again to stop and save.
+- **Save what just happened:** tick **Keep the last moments ready** and choose how many seconds. When something good happens, press C, and it is saved from before you pressed the key. Until then, nothing is written to your disk.
+
+Clips are MP4 files in the **Arisuviewer** folder inside your Videos folder. Click **Change folder…** to put them somewhere else. They have up to 60 pictures a second and are at most 2560 × 1440 large. One minute of a busy game takes about 110 MB.
+
 ### Show it in Discord
 
 In a call, choose **Share Your Screen**, pick the **Arisuviewer** window rather than the whole screen, and leave sound sharing on.
@@ -108,6 +130,10 @@ Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for
 | VTube Studio does not appear | Turn on Spout2 in VTube Studio. On a laptop with two graphics chips, make both programs use the same one in **Settings > System > Display > Graphics**. |
 | My model has a colored background | In VTube Studio, choose the **Color Picker** background and turn on **Transparent in capture**. |
 | The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
+| A clip of a window is black | Some programs, such as film services, do not allow recording. |
+| A clip of a window has no sound | On older versions of Windows 10 one program cannot be heard on its own. Record the whole screen instead. |
+| There is a yellow line around a window or screen while it is recorded | Windows 10 draws it to show that something is being recorded. |
+| Ctrl+Shift+F9 or Ctrl+Shift+F10 does nothing | Another program uses the same keys. Use R and C in Arisuviewer's window. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |
 
 To check a card in detail, close Arisuviewer and run `cargo run --release --example check`. Add `-- --device "NAME"` to check a webcam.

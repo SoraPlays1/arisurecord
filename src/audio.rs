@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    _AUDCLNT_BUFFERFLAGS, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
@@ -25,10 +26,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::clock;
 use crate::devices::{self, Card, Sound, SoundChoice};
 use crate::sync_buffer::SyncBuffer;
 
-const RATE: u32 = 48_000;
+pub const RATE: u32 = 48_000;
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// Asked of Windows in 100 ns units: 20 ms, about the least that shared devices allow.
 const DEVICE_BUFFER: i64 = 200_000;
@@ -73,8 +75,12 @@ struct Shared {
     delay_ms: AtomicU32,
     skips: AtomicU32,
     dropouts: AtomicU32,
+    listener: Mutex<Option<Listener>>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
+
+/// Is given all sound, interleaved, with the time at which its first frame was heard.
+pub type Listener = Box<dyn FnMut(i64, &[f32]) + Send>;
 
 /// The running sound side of the app.
 pub struct Audio {
@@ -103,6 +109,7 @@ impl Audio {
             delay_ms: AtomicU32::new(0),
             skips: AtomicU32::new(0),
             dropouts: AtomicU32::new(0),
+            listener: Mutex::new(None),
             wake: Box::new(wake),
         });
         let nudge = Arc::new(Event::new()?);
@@ -133,6 +140,11 @@ impl Audio {
 
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Passes on the card's sound as it comes in, before volume and mute.
+    pub fn listen(&self, listener: Option<Listener>) {
+        *self.shared.listener.lock().unwrap() = listener;
     }
 
     /// Turns the input back on in the Windows sound settings.
@@ -268,25 +280,16 @@ impl Engine {
     /// Takes waiting sound from the card.
     fn receive(&mut self, input: &Input) -> Result<()> {
         let mut peak = f32::from_bits(self.shared.peak.load(Ordering::Relaxed));
-        unsafe {
-            while input.capture.GetNextPacketSize()? > 0 {
-                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-                input.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                let samples = frames as usize * 2;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    self.scratch.clear();
-                    self.scratch.resize(samples, 0.0);
-                    self.buffer.push(&self.scratch);
-                } else {
-                    let sound = std::slice::from_raw_parts(data.cast::<f32>(), samples);
-                    peak = sound.iter().fold(peak, |peak, s| peak.max(s.abs()));
-                    self.buffer.push(sound);
-                }
-                input.capture.ReleaseBuffer(frames)?;
+        let mut listener = self.shared.listener.lock().unwrap();
+        let result = receive(&input.capture, &mut self.scratch, |time, sound| {
+            peak = sound.iter().fold(peak, |peak, s| peak.max(s.abs()));
+            self.buffer.push(sound);
+            if let Some(listener) = listener.as_mut() {
+                listener(time, sound);
             }
-        }
+        });
         self.shared.peak.store(peak.to_bits(), Ordering::Relaxed);
-        Ok(())
+        result
     }
 
     /// Tops up the speakers.
@@ -321,18 +324,49 @@ impl Engine {
     }
 }
 
+/// Hands over everything that is waiting, piece by piece, with the time at which each was heard.
+/// `silence` is memory to reuse.
+pub fn receive(
+    capture: &IAudioCaptureClient,
+    silence: &mut Vec<f32>,
+    mut each: impl FnMut(i64, &[f32]),
+) -> Result<()> {
+    unsafe {
+        while capture.GetNextPacketSize()? > 0 {
+            let (mut data, mut frames, mut flags, mut time) = (std::ptr::null_mut(), 0, 0, 0);
+            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut time))?;
+            let samples = frames as usize * 2;
+            let has = |flag: _AUDCLNT_BUFFERFLAGS| flags & flag.0 as u32 != 0;
+            let mut time = time as i64;
+            let now = clock::now();
+            if has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || (now - time).abs() > clock::SECOND {
+                time = now - i64::from(frames) * clock::SECOND / i64::from(RATE);
+            }
+            if has(AUDCLNT_BUFFERFLAGS_SILENT) || data.is_null() {
+                silence.clear();
+                silence.resize(samples, 0.0);
+                each(time, silence);
+            } else {
+                each(time, std::slice::from_raw_parts(data.cast::<f32>(), samples));
+            }
+            capture.ReleaseBuffer(frames)?;
+        }
+    }
+    Ok(())
+}
+
 /// An auto-reset Windows event.
-struct Event(HANDLE);
+pub struct Event(pub HANDLE);
 // SAFETY: event handles may be used from any thread.
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         unsafe { Ok(Self(CreateEventW(None, false, false, PCWSTR::null())?)) }
     }
 
-    fn set(&self) {
+    pub fn set(&self) {
         unsafe {
             let _ = SetEvent(self.0);
         }
@@ -348,13 +382,18 @@ impl Drop for Event {
 }
 
 /// An open sound device, input or output, converted by Windows to 48 kHz stereo.
-struct Stream {
-    client: IAudioClient,
-    ready: Event,
+pub struct Stream {
+    pub client: IAudioClient,
+    pub ready: Event,
 }
 
 impl Stream {
     unsafe fn open(device: &IMMDevice) -> Result<Self> {
+        unsafe { Self::new(device.Activate(CLSCTX_ALL, None)?, 0) }
+    }
+
+    /// `flags` are added to the usual ones.
+    pub fn new(client: IAudioClient, flags: u32) -> Result<Self> {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
             nChannels: 2,
@@ -365,12 +404,12 @@ impl Stream {
             cbSize: 0,
         };
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                    | flags,
                 DEVICE_BUFFER,
                 0,
                 &format,

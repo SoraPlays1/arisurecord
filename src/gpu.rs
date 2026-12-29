@@ -97,7 +97,8 @@ impl Screen {
             label: Some("picture"),
             source: wgpu::ShaderSource::Wgsl([VERTEX, SHADER].concat().into()),
         });
-        let pipeline = pipeline(device, &shader, "fragment");
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pipeline = pipeline(device, &shader, "fragment", format);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -294,6 +295,7 @@ pub fn pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     fragment: &str,
+    format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),
@@ -311,7 +313,7 @@ pub fn pipeline(
             module: shader,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            targets: &[Some(format.into())],
         }),
         multiview_mask: None,
         cache: None,

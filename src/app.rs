@@ -1,8 +1,8 @@
 //! The window: the picture, the controls that appear over it, and the messages.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -14,14 +14,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Audio};
 use crate::camera::{Camera, CameraChoice};
+use crate::capture::{self, Subject};
+use crate::clip_menu::{self, clock_text};
+use crate::clip_view::ClipView;
+use crate::clips::{self, Clips};
+use crate::clock;
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::effects::{Amounts, Effects, LOOKS};
 use crate::gpu::{Screen, Sheet};
+use crate::hotkeys::{Hotkeys, Pressed};
 use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange, part};
 use crate::layout_menu::{self, Choices, Request};
 use crate::library::{Event, Library};
 use crate::modes::{Mode, menu_modes};
 use crate::mouse::{self, CORNERS, Hold};
+use crate::recorder::{self, Feed, Recorder};
 use crate::spout;
 use crate::stickers::Album;
 use crate::update::{self, Failure, Updater};
@@ -30,11 +37,16 @@ use crate::video::{self, Phase, Problem, Video};
 /// How long the controls stay after the mouse stops.
 const CONTROLS_STAY: f32 = 2.5;
 /// Room for all the controls on one line, with a long card name.
-const CONTROLS_WIDTH: f32 = 1030.0;
+const CONTROLS_WIDTH: f32 = 1140.0;
 /// How long a new version is announced before it only shows together with the controls.
 const OFFER_STAYS: Duration = Duration::from_secs(12);
 /// How long a new camera picture waits for the game's next one, so that one drawing shows both.
 const CAMERA_WAITS: Duration = Duration::from_millis(20);
+
+/// How long the window says that a clip was saved, or why not.
+const CLIP_NEWS_STAYS: Duration = Duration::from_secs(8);
+/// How often the Clips menu looks for windows that were opened or closed.
+const LIST_WINDOWS_EVERY: Duration = Duration::from_secs(1);
 
 /// Everything remembered between runs. Windows position and size are remembered by eframe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +61,7 @@ struct Settings {
     muted: bool,
     effects: Effects,
     layout: Layout,
+    clips: Clips,
 }
 
 impl Default for Settings {
@@ -61,10 +74,12 @@ impl Default for Settings {
             muted: false,
             effects: Effects::default(),
             layout: Layout::default(),
+            clips: Clips::default(),
         }
     }
 }
 
+const RECORDING: Color32 = Color32::from_rgb(255, 90, 90);
 const SETTINGS: &str = "settings";
 /// Where eframe keeps the window's position and size.
 const WINDOW: &str = "window";
@@ -83,6 +98,8 @@ struct SavedGeometry {
 }
 
 pub struct App {
+    /// The window as Windows knows it.
+    handle: isize,
     settings: Settings,
     video: Video,
     audio: Audio,
@@ -93,6 +110,17 @@ pub struct App {
     library: Library<Picture>,
     frame: LayoutPicture,
     album: Album,
+    recorder: Recorder,
+    /// Draws the viewer for clips while it is being recorded.
+    clip_view: Option<ClipView>,
+    /// Whether every picture counts even if the window is minimised.
+    in_clips: Arc<AtomicBool>,
+    /// What the Clips menu offers, and when that was looked up.
+    clip_choices: Option<(Instant, clip_menu::Choices)>,
+    /// The last thing that happened to a clip, and when.
+    clip_news: Option<(Instant, ClipNews)>,
+    chosen_folder: Arc<Mutex<Option<PathBuf>>>,
+    hotkeys: Hotkeys,
     /// The card whose sound was last asked for.
     sound_card: Option<Card>,
     menu_open: bool,
@@ -117,6 +145,7 @@ impl App {
         let mut settings: Settings =
             cc.storage.and_then(|s| eframe::get_value(s, SETTINGS)).unwrap_or_default();
         settings.volume = settings.volume.clamp(0.0, 1.0);
+        settings.clips = settings.clips.loaded();
 
         let window = cc.storage.and_then(usable_window);
         if window.is_none() {
@@ -130,8 +159,20 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
         };
+        let handle = handle(cc);
+        let in_clips = Arc::new(AtomicBool::new(false));
+        let new_picture = {
+            let (wake, in_clips) = (wake(), in_clips.clone());
+            move || {
+                wake();
+                if in_clips.load(Ordering::Relaxed) {
+                    draw_if_minimised(handle);
+                }
+            }
+        };
         Ok(Self {
-            video: Video::start(settings.card.clone(), settings.mode, wake()),
+            handle,
+            video: Video::start(settings.card.clone(), settings.mode, new_picture),
             audio: Audio::start(settings.sound.clone(), settings.volume, settings.muted, wake())?,
             screen: Screen::new(&gpu.device),
             camera: None,
@@ -144,6 +185,13 @@ impl App {
             ),
             frame: LayoutPicture::default(),
             album: Album::new(folder("pictures"), wake()),
+            recorder: Recorder::new(wake()),
+            clip_view: None,
+            in_clips,
+            clip_choices: None,
+            clip_news: None,
+            chosen_folder: Arc::default(),
+            hotkeys: Hotkeys::start(wake()),
             settings,
             sound_card: None,
             menu_open: false,
@@ -156,8 +204,10 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let full = is_fullscreen(ctx);
-        let [toggle, leave, mute, effects] =
-            ctx.input(|i| [Key::F11, Key::Escape, Key::M, Key::E].map(|key| i.key_pressed(key)));
+        let keys = [Key::F11, Key::Escape, Key::M, Key::E, Key::R, Key::C];
+        let [toggle, leave, mute, effects, record, save_last] =
+            // With Ctrl or Alt they mean something else.
+            ctx.input(|i| keys.map(|key| i.key_pressed(key) && !i.modifiers.any()));
         if toggle || (leave && full && !ctx.any_popup_open()) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
@@ -166,6 +216,15 @@ impl App {
         }
         if effects {
             self.settings.effects.on = !self.settings.effects.on;
+        }
+        let mut pressed = self.hotkeys.pressed();
+        pressed.extend(record.then_some(Pressed::Record));
+        pressed.extend(save_last.then_some(Pressed::SaveLast));
+        for key in pressed {
+            match key {
+                Pressed::Record => self.toggle_recording(),
+                Pressed::SaveLast => self.save_last_moments(),
+            }
         }
     }
 
@@ -187,6 +246,15 @@ impl App {
             menu_open |= self.sound_menu(ui, status, sound);
             menu_open |= self.effects_menu(ui);
             menu_open |= self.layout_menu(ui, status);
+            menu_open |= self.clip_menu(ui);
+
+            let recording = self.recorder.recording().is_some();
+            let (icon, help) =
+                if recording { ("■", "Stop and save (R)") } else { ("●", "Record (R)") };
+            let icon = egui::RichText::new(icon).color(RECORDING);
+            if ui.button(icon).on_hover_text(help).clicked() {
+                self.toggle_recording();
+            }
 
             let icon = if self.settings.muted { "🔇" } else { "🔊" };
             if ui.button(icon).on_hover_text("Mute (M)").clicked() {
@@ -339,6 +407,151 @@ impl App {
         open
     }
 
+    fn clip_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let button = ui.button("Clips").on_hover_text("Record the game, a screen or a window");
+        let recording = self.recorder.recording();
+        let mut request = None;
+        let open = egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let fresh = |(at, _): &(Instant, _)| at.elapsed() < LIST_WINDOWS_EVERY;
+                let (_, choices) = match self.clip_choices.take().filter(fresh) {
+                    Some(choices) => self.clip_choices.insert(choices),
+                    None => self.clip_choices.insert((
+                        Instant::now(),
+                        clip_menu::Choices {
+                            screens: capture::screens(),
+                            windows: capture::windows(),
+                            recording,
+                        },
+                    )),
+                };
+                choices.recording = recording;
+                request = clip_menu::panel(ui, &mut self.settings.clips, choices);
+            })
+            .is_some();
+        match request {
+            Some(clip_menu::Request::Start | clip_menu::Request::Stop) => self.toggle_recording(),
+            Some(clip_menu::Request::SaveLast) => self.save_last_moments(),
+            Some(clip_menu::Request::ChooseFolder) => {
+                let (chosen, ctx) = (self.chosen_folder.clone(), ui.ctx().clone());
+                let start = self.settings.clips.folder();
+                clips::choose_folder(self.handle, start, move |folder| {
+                    *chosen.lock().unwrap() = Some(folder);
+                    ctx.request_repaint();
+                });
+            }
+            Some(clip_menu::Request::ShowFolder) => {
+                let folder = self.settings.clips.folder();
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+            }
+            None => {}
+        }
+        open
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recorder.recording().is_some() {
+            self.recorder.stop();
+        } else {
+            self.clip_news = None;
+            self.recorder.start(&self.settings.clips);
+        }
+    }
+
+    fn save_last_moments(&mut self) {
+        if self.settings.clips.keep {
+            self.recorder.save_last(&self.settings.clips);
+        } else {
+            let help = "To save what just happened, first turn on “Keep the last moments ready” \
+                        in the Clips menu.";
+            self.tell(ClipNews::Problem(help.into()));
+        }
+    }
+
+    fn tell(&mut self, news: ClipNews) {
+        self.clip_news = Some((Instant::now(), news));
+    }
+
+    /// Keeps recording going, and draws the viewer for it. `shown` is when the card sent the picture
+    /// that is new in this drawing.
+    fn refresh_clips(&mut self, gpu: &RenderState, shown: Option<Instant>) {
+        if let Some(folder) = self.chosen_folder.lock().unwrap().take() {
+            self.settings.clips.folder = Some(folder);
+        }
+        for event in self.recorder.events() {
+            match event {
+                recorder::Event::Saved(path) => self.tell(ClipNews::Saved(path)),
+                recorder::Event::NotSaved(problem) | recorder::Event::Ended(problem) => {
+                    self.tell(ClipNews::Problem(problem));
+                }
+                recorder::Event::Failed(problem) => {
+                    // Otherwise it would fail again and again.
+                    self.settings.clips.keep = false;
+                    self.tell(ClipNews::Problem(problem));
+                }
+                recorder::Event::Gone => {
+                    self.settings.clips.subject = Subject::Viewer;
+                    let text = "What you were recording was closed. Clips show Arisuviewer again.";
+                    self.tell(ClipNews::Problem(text.into()));
+                }
+            }
+        }
+        self.recorder.refresh(&self.settings.clips);
+
+        let feed = self.recorder.viewer();
+        self.in_clips.store(feed.is_some(), Ordering::Relaxed);
+        if feed.as_ref().map(|feed| feed.id) != self.clip_view.as_ref().map(|view| view.session) {
+            self.audio.listen(feed.as_ref().map(Feed::listener));
+            let game = self.screen.image().map_or(vec2(1920.0, 1080.0), |(_, size)| size);
+            self.clip_view = feed.map(|feed| ClipView::new(gpu, ClipView::size_for(game), feed));
+        }
+        // Taken out for a moment, because drawing needs the rest of the app.
+        let Some(mut view) = self.clip_view.take() else { return };
+        let live = self.video.status().phase == Phase::Live;
+        // While the game runs, only its own pictures count, or moving the mouse would add more.
+        if shown.is_some() || !live {
+            let ago = shown.map_or(Duration::ZERO, |shown| shown.elapsed());
+            let time = clock::now() - ago.as_nanos() as i64 / 100;
+            let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
+            view.take(gpu, time, |painter| {
+                let scene = self.arrange(painter.clip_rect(), shape);
+                self.draw(painter, &scene, image, live);
+            });
+        }
+        self.clip_view = Some(view);
+    }
+
+    /// Says for a while what became of a clip. Returns where the message ends.
+    fn show_clip_news(&mut self, ctx: &egui::Context, top: f32) -> f32 {
+        let Some((since, news)) = &self.clip_news else { return top };
+        let Some(left) = CLIP_NEWS_STAYS.checked_sub(since.elapsed()) else {
+            self.clip_news = None;
+            return top;
+        };
+        ctx.request_repaint_after(left);
+        let text = match news {
+            ClipNews::Saved(path) => {
+                format!("Saved: {}", path.file_name().unwrap_or_default().to_string_lossy())
+            }
+            ClipNews::Problem(problem) => problem.clone(),
+        };
+        let mut done = false;
+        let area = notice(ctx, Id::unique("clip"), top, &text, |ui| {
+            if let ClipNews::Saved(path) = news
+                && ui.button("Show in folder").clicked()
+            {
+                clips::show(path);
+                done = true;
+            }
+        });
+        if done {
+            self.clip_news = None;
+        }
+        area.bottom() + 8.0
+    }
+
     /// Starts and stops the camera as chosen, and fetches its newest picture.
     fn refresh_camera(&mut self, ctx: &egui::Context, gpu: &RenderState) {
         let chosen = self.settings.layout.camera.as_ref();
@@ -474,7 +687,9 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(gpu) = frame.wgpu_render_state() {
+            let mut shown = None;
             if let Some(picture) = self.video.take_picture() {
+                shown = Some(picture.arrived);
                 self.screen.show(gpu, &picture, &self.settings.effects);
                 self.video.recycle(picture);
             }
@@ -484,6 +699,7 @@ impl eframe::App for App {
                 // The menu could cover the new picture, which now wants to be moved.
                 egui::Popup::close_all(ctx);
             }
+            self.refresh_clips(gpu, shown);
         }
         self.shortcuts(ctx);
     }
@@ -543,10 +759,26 @@ impl eframe::App for App {
             notices_end = area.bottom() + 8.0;
         }
 
+        notices_end = self.show_clip_news(&ctx, notices_end);
+        if let Some(length) = self.recorder.recording() {
+            let corner = area.right_top() + vec2(-16.0, 16.0);
+            let text = format!("● {}", clock_text(length));
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::unique("recording"),
+            ));
+            let text = painter.layout_no_wrap(text, FontId::proportional(16.0), RECORDING);
+            let place = Align2::RIGHT_TOP.anchor_size(corner, text.size());
+            painter.rect_filled(place.expand(6.0), 6.0, Color32::from_black_alpha(160));
+            painter.galley(place.min, text, RECORDING);
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
         let bar_id = Id::unique("controls");
-        let on_bar = ctx
-            .layer_id_at(ctx.pointer_latest_pos().unwrap_or_default())
-            .is_some_and(|layer| layer.id == bar_id || layer.id == Id::unique("update"));
+        let on_bar =
+            ctx.layer_id_at(ctx.pointer_latest_pos().unwrap_or_default()).is_some_and(|layer| {
+                [bar_id, Id::unique("update"), Id::unique("clip")].contains(&layer.id)
+            });
         let wanted = !live || self.menu_open || on_bar || idle < CONTROLS_STAY;
         self.update_notice(&ctx, notices_end, !wanted);
         let opacity = ctx.animate_bool(Id::unique("controls shown"), wanted);
@@ -581,6 +813,34 @@ impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool {
         false
     }
+}
+
+/// The window as Windows knows it.
+fn handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// Windows never asks a minimised window to draw, and eframe then looks only ten times a second
+/// whether there is something to do. Clips would be choppy.
+fn draw_if_minimised(window: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, PostMessageW, WM_PAINT};
+    let window = HWND(window as *mut _);
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = PostMessageW(Some(window), WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// What became of a clip.
+enum ClipNews {
+    Saved(PathBuf),
+    Problem(String),
 }
 
 /// The layout picture on the graphics card.

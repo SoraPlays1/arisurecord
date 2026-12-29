@@ -248,11 +248,13 @@ impl Programs {
             label: Some("effects"),
             source: wgpu::ShaderSource::Wgsl([VERTEX, SHADER].concat().into()),
         });
+        let program =
+            |fragment| pipeline(device, &shader, fragment, wgpu::TextureFormat::Rgba8Unorm);
         Self {
-            lights: pipeline(device, &shader, "lights"),
-            blur_across: pipeline(device, &shader, "blur_across"),
-            blur_down: pipeline(device, &shader, "blur_down"),
-            finish: pipeline(device, &shader, "finish"),
+            lights: program("lights"),
+            blur_across: program("blur_across"),
+            blur_down: program("blur_down"),
+            finish: program("finish"),
             amounts: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("effects"),
                 size: size_of::<Amounts>() as u64,
