@@ -10,12 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::{fs, io, thread};
 
 use image::{DynamicImage, ImageDecoder, ImageResult, RgbaImage};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_ABORT, HWND};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::{
+    FOF_ALLOWUNDO, FOF_NO_UI, FOFX_RECYCLEONDELETE, FileOpenDialog, FileOperation, IFileOpenDialog,
+    IFileOperation, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{HSTRING, w};
 
@@ -27,7 +31,10 @@ pub enum Event<T> {
     /// A picture was added to the folder under this name.
     Added(PathBuf),
     Opened(PathBuf, Result<T, String>),
-    NotAdded(String),
+    /// This picture is no longer in the folder.
+    Deleted(PathBuf),
+    /// A picture could not be added or deleted, with the reason in words.
+    Failed(String),
 }
 
 /// Turns a file into what it is used as.
@@ -84,16 +91,32 @@ impl<T: Send + 'static> Library<T> {
             let chosen = choose_file(HWND(owner as *mut _), title)?;
             // Checked first, so the folder only gets pictures that work.
             Some(match load(&chosen) {
-                Err(error) => Event::NotAdded(explain(error)),
+                Err(error) => Event::Failed(explain(error)),
                 Ok(_) => match copy_into(&folder, &chosen) {
                     Ok(name) => Event::Added(name),
-                    Err(error) => Event::NotAdded(format!("The picture can't be copied: {error}")),
+                    Err(error) => Event::Failed(format!("The picture can't be copied: {error}")),
                 },
             })
         });
     }
 
-    /// Shows the folder in Explorer, where pictures can be renamed or removed.
+    /// Moves a picture to the Recycle Bin. The file it was once copied from stays where it is.
+    pub fn delete(&self, name: PathBuf) {
+        let path = self.folder.join(&name);
+        self.run(move || {
+            // It may have been removed in Explorer already.
+            let result = if path.exists() { recycle(&path) } else { Ok(()) };
+            Some(match result {
+                Ok(()) => Event::Deleted(name),
+                Err(error) => {
+                    let problem = error.message();
+                    Event::Failed(format!("{} can't be deleted: {problem}", name.display()))
+                }
+            })
+        });
+    }
+
+    /// Shows the folder in Explorer, where pictures can be renamed.
     pub fn show_folder(&self) {
         let _ = fs::create_dir_all(&self.folder);
         let _ = std::process::Command::new("explorer.exe").arg(&self.folder).spawn();
@@ -176,6 +199,20 @@ fn copy_into(folder: &Path, file: &Path) -> io::Result<PathBuf> {
     unreachable!("there is always a free number")
 }
 
+/// Puts a file in the Recycle Bin, from which it can be restored.
+fn recycle(file: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        // Without a Recycle Bin the last flag makes this fail, rather than lose the file for good.
+        work.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
+        work.DeleteItem(&item, None)?;
+        work.PerformOperations()?;
+        if work.GetAnyOperationsAborted()?.as_bool() { Err(E_ABORT.into()) } else { Ok(()) }
+    }
+}
+
 /// Shows Windows' own dialog. Returns nothing if it was cancelled.
 fn choose_file(owner: HWND, title: &str) -> Option<PathBuf> {
     unsafe {
@@ -233,6 +270,47 @@ mod tests {
         // A picture that is already in the folder stays where it is.
         let inside = library.0.join("My layout (2).png");
         assert_eq!(copy_into(&library.0, &inside).unwrap(), Path::new("My layout (2).png"));
+    }
+
+    fn next<T: Send + 'static>(library: &Library<T>) -> Event<T> {
+        let start = Instant::now();
+        loop {
+            if let Some(event) = library.events().pop() {
+                return event;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "nothing happened");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_picture_that_is_gone_already_counts_as_deleted() {
+        let folder = Folder::new("gone");
+        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
+        library.delete("gone.png".into());
+        assert!(matches!(next(&library), Event::Deleted(name) if name == Path::new("gone.png")));
+    }
+
+    #[test]
+    #[ignore = "leaves a file in the Recycle Bin"]
+    fn deleted_pictures_go_to_the_recycle_bin() {
+        let folder = Folder::new("recycle");
+        for name in ["Arisuviewer test 1.png", "Arisuviewer test 2.png"] {
+            fs::write(folder.0.join(name), b"test").unwrap();
+        }
+        let library = Library::new(folder.0.clone(), "", Picture::load, || ());
+        library.delete("Arisuviewer test 1.png".into());
+        assert!(matches!(next(&library), Event::Deleted(_)));
+        assert_eq!(library.names(), [PathBuf::from("Arisuviewer test 2.png")]);
+        // One that is in use stays, and the reason is told.
+        let path = folder.0.join("Arisuviewer test 2.png");
+        use std::os::windows::fs::OpenOptionsExt;
+        let in_use = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        library.delete("Arisuviewer test 2.png".into());
+        let Event::Failed(problem) = next(&library) else { panic!("it was deleted") };
+        println!("{problem}");
+        drop(in_use);
+        assert!(path.exists());
     }
 
     #[test]

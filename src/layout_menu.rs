@@ -8,6 +8,7 @@ use eframe::egui::{self, Align, Button, Color32, RichText, vec2};
 use crate::camera::CameraChoice;
 use crate::layout::{Layout, Opening, Picture, Place};
 use crate::stickers::{Placed, Sticker};
+use crate::theme::{self, Icon};
 
 /// What can be chosen now.
 #[derive(Default)]
@@ -25,17 +26,19 @@ pub struct Choices<'a> {
 }
 
 /// Something the menu cannot do by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     AddLayout,
     ShowLayouts,
+    DeleteLayout(PathBuf),
     AddSticker,
     ShowStickers,
+    DeleteSticker(PathBuf),
 }
 
 pub fn panel(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
     ui.set_max_width(330.0);
-    let tallest = ui.ctx().viewport_rect().height() - 110.0;
+    let tallest = theme::menu_height(ui.ctx());
     egui::ScrollArea::vertical()
         .max_height(tallest)
         // Without this the menu would keep its first size, and hide what a choice adds to it.
@@ -51,7 +54,7 @@ pub fn panel(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Optio
 }
 
 fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
-    ui.strong("Camera");
+    theme::heading(ui, "Camera");
     if ui.selectable_label(layout.camera.is_none(), "None").clicked() {
         layout.camera = None;
     }
@@ -124,17 +127,23 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
 }
 
 fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
-    ui.strong("Stream layout");
+    theme::heading(ui, "Stream layout");
     let mut picked = None;
+    let mut request = None;
     if ui.selectable_label(layout.picture.is_none(), "None").clicked() {
         picked = Some(None);
     }
     for name in &choices.layouts {
         let chosen = layout.picture.as_ref() == Some(name);
-        let text = name.file_stem().unwrap_or_default().to_string_lossy();
-        if ui.selectable_label(chosen, text).clicked() && !chosen {
-            picked = Some(Some(name.as_path()));
-        }
+        let delete = Request::DeleteLayout(name.clone());
+        let deleted = line(ui, name, delete, |ui| {
+            rest(ui, |ui| {
+                if ui.selectable_label(chosen, title(name)).clicked() && !chosen {
+                    picked = Some(Some(name.as_path()));
+                }
+            });
+        });
+        request = deleted.or(request);
     }
     if let Some(picked) = picked {
         choose(layout, picked);
@@ -163,22 +172,24 @@ fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
         if ui.button("Add a layout…").clicked() {
             return Some(Request::AddLayout);
         }
-        let folder = ui.button("Open folder").on_hover_text("Rename or remove your layouts");
+        let folder = ui.button("Open folder").on_hover_text("Rename or share your layouts");
         folder.clicked().then_some(Request::ShowLayouts)
     })
     .inner
+    .or(request)
 }
 
 fn stickers(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option<Request> {
-    ui.strong("Pictures");
+    theme::heading(ui, "Pictures");
     let shown = layout.stickers.iter().filter(|sticker| sticker.shown);
     let several = shown.clone().count() > 1;
     // A shown picture stays in the list after its file was removed, so it can be hidden.
     let missing =
         shown.map(|sticker| &sticker.name).filter(|name| !choices.stickers.contains(name));
     let names: Vec<PathBuf> = choices.stickers.iter().chain(missing).cloned().collect();
+    let mut request = None;
     for name in names {
-        sticker(ui, &mut layout.stickers, name, several);
+        request = sticker(ui, &mut layout.stickers, name, several).or(request);
     }
     if let Some(problem) = &choices.sticker_problem {
         note(ui, problem, true);
@@ -193,44 +204,107 @@ fn stickers(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
         if ui.button("Add a picture…").clicked() {
             return Some(Request::AddSticker);
         }
-        let folder = ui.button("Open folder").on_hover_text("Rename or remove your pictures");
+        let folder = ui.button("Open folder").on_hover_text("Rename your pictures");
         folder.clicked().then_some(Request::ShowStickers)
     })
     .inner
+    .or(request)
+}
+
+/// One line of a list of files. What `contents` adds after the button that deletes the file goes
+/// from right to left. The button asks first, because a click can slip.
+fn line(
+    ui: &mut egui::Ui,
+    name: &Path,
+    delete: Request,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> Option<Request> {
+    let asked = egui::Id::unique("asked to delete");
+    let is_asked = ui.data(|data| data.get_temp(asked)) == Some(delete.clone());
+    let ask = |ui: &egui::Ui, about: Option<Request>| {
+        ui.data_mut(|data| match about {
+            Some(about) => {
+                data.insert_temp(asked, about);
+            }
+            None => data.remove::<Request>(asked),
+        });
+    };
+    let mut confirmed = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if is_asked {
+                if ui.button("Keep").clicked() {
+                    ask(ui, None);
+                }
+                let button = Button::new(RichText::new("Delete").color(Color32::WHITE));
+                let button = ui.add(button.fill(theme::QUEEN));
+                if button.on_hover_text("Moves it to the Recycle Bin").clicked() {
+                    ask(ui, None);
+                    confirmed = true;
+                }
+            } else if ui.button(Icon::Bin.text(ui.ctx())).on_hover_text("Delete").clicked() {
+                ask(ui, Some(delete.clone()));
+            }
+            if is_asked {
+                rest(ui, |ui| {
+                    ui.label(format!("Delete “{}”?", title(name)));
+                });
+            } else {
+                contents(ui);
+            }
+        });
+    });
+    confirmed.then_some(delete)
+}
+
+/// Fills what is left of a line with a name, and cuts a long one short.
+fn rest(ui: &mut egui::Ui, name: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        name(ui);
+    });
+}
+
+/// Forgets which file was about to be deleted. For when the menu closes.
+pub fn closed(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<Request>(egui::Id::unique("asked to delete")));
+}
+
+/// A file's name without its kind.
+fn title(name: &Path) -> String {
+    name.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// One line of the list: whether the picture is shown, its size, and whether it lies on top.
-fn sticker(ui: &mut egui::Ui, stickers: &mut Vec<Sticker>, name: PathBuf, several: bool) {
+fn sticker(
+    ui: &mut egui::Ui,
+    stickers: &mut Vec<Sticker>,
+    name: PathBuf,
+    several: bool,
+) -> Option<Request> {
     let found = stickers.iter().position(|sticker| sticker.name == name);
     let was_shown = found.is_some_and(|i| stickers[i].shown);
     let mut shown = was_shown;
     let mut to_front = false;
-    ui.horizontal(|ui| {
-        let line = egui::Layout::right_to_left(Align::Center);
-        ui.with_layout(line, |ui| {
-            if let Some(i) = found.filter(|_| was_shown) {
-                let front = Button::new("Front").small();
-                if several {
-                    let help = "Put it on top of the other pictures";
-                    to_front = ui.add(front).on_hover_text(help).clicked();
-                }
-                if let Some(placed) = &mut stickers[i].placed {
-                    let mut percent = (placed.size * 100.0).round();
-                    let sizes = Placed::SIZES.start() * 100.0..=Placed::SIZES.end() * 100.0;
-                    ui.spacing_mut().slider_width = 80.0;
-                    let slider = egui::Slider::new(&mut percent, sizes)
-                        .custom_formatter(|value, _| format!("{value:.0}%"));
-                    if ui.add(slider).on_hover_text("Size").changed() {
-                        placed.size = percent / 100.0;
-                    }
+    let request = line(ui, &name, Request::DeleteSticker(name.clone()), |ui| {
+        if let Some(i) = found.filter(|_| was_shown) {
+            if several {
+                let front = ui.button("Front").on_hover_text("Put it on top of the other pictures");
+                to_front = front.clicked();
+            }
+            if let Some(placed) = &mut stickers[i].placed {
+                let mut percent = (placed.size * 100.0).round();
+                let sizes = Placed::SIZES.start() * 100.0..=Placed::SIZES.end() * 100.0;
+                ui.spacing_mut().slider_width = 70.0;
+                let slider = egui::Slider::new(&mut percent, sizes)
+                    .custom_formatter(|value, _| format!("{value:.0}%"));
+                if ui.add(slider).on_hover_text("Size").changed() {
+                    placed.size = percent / 100.0;
                 }
             }
-            // The name gets the room that is left, and a long one is cut short.
-            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                let text = name.file_stem().unwrap_or_default().to_string_lossy();
-                ui.checkbox(&mut shown, text);
-            });
+        }
+        rest(ui, |ui| {
+            ui.checkbox(&mut shown, title(&name));
         });
     });
     match found {
@@ -242,6 +316,7 @@ fn sticker(ui: &mut egui::Ui, stickers: &mut Vec<Sticker>, name: PathBuf, severa
         None if shown => stickers.push(Sticker { name, shown, placed: None }),
         None => {}
     }
+    request
 }
 
 /// Switches to another layout. The camera goes to that layout's own camera window, if it has one.
@@ -252,7 +327,7 @@ pub fn choose(layout: &mut Layout, picture: Option<&Path>) {
 
 /// A small line of help, or of trouble.
 pub fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
-    let color = if warning { Color32::from_rgb(255, 190, 90) } else { Color32::GRAY };
+    let color = if warning { theme::WARNING } else { theme::FAINT };
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 
@@ -275,9 +350,11 @@ mod tests {
                 let mut frame = |events| {
                     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 600.0)));
                     let input = egui::RawInput { screen_rect, events, ..Default::default() };
-                    ctx.run_ui(input, |ui| request = panel(ui, &mut layout, choices).or(request))
-                        .textures_delta
-                        .clear();
+                    ctx.run_ui(input, |ui| {
+                        request = panel(ui, &mut layout, choices).or(request.take());
+                    })
+                    .textures_delta
+                    .clear();
                 };
                 let pos = pos2(x as f32, y as f32);
                 let button = |pressed| {
@@ -343,6 +420,81 @@ mod tests {
         let corner = Layout { place: Place::TopLeft, ..start };
         let (layouts, _) = click_everywhere(&corner, &choices);
         assert!(layouts.iter().any(|layout| layout.make_room));
+    }
+
+    /// Clicks the button that deletes, and then one spot after the other.
+    #[test]
+    fn deleting_asks_first() {
+        let choices = Choices {
+            layouts: vec!["Pink.png".into(), "Blue.png".into()],
+            stickers: vec!["Logo.png".into()],
+            ..Choices::default()
+        };
+        let mut found = Vec::new();
+        for y in (4..400).step_by(6) {
+            let ctx = egui::Context::default();
+            let mut layout = Layout::default();
+            let mut click = |x: f32| {
+                let mut request = None;
+                let pos = pos2(x, y as f32);
+                let button = |pressed| {
+                    let modifiers = Modifiers::NONE;
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+                };
+                let events =
+                    [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]];
+                for events in events.into_iter().chain([vec![]]) {
+                    let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(330.0, 600.0)));
+                    let input = egui::RawInput { screen_rect, events, ..Default::default() };
+                    ctx.run_ui(input, |ui| {
+                        request = panel(ui, &mut layout, &choices).or(request.take())
+                    })
+                    .textures_delta
+                    .clear();
+                }
+                request
+            };
+            // The bin is the last thing on its line. Where it was, there is now a button to keep it.
+            let bin = (0..6).map(|i| 322.0 - 6.0 * i as f32);
+            for x in bin {
+                assert!(!matches!(
+                    click(x),
+                    Some(Request::DeleteLayout(_) | Request::DeleteSticker(_))
+                ));
+            }
+        }
+        let ctx = egui::Context::default();
+        for name in ["Pink.png", "Blue.png", "Logo.png"] {
+            let about = match name {
+                "Logo.png" => Request::DeleteSticker(name.into()),
+                _ => Request::DeleteLayout(name.into()),
+            };
+            for (x, y) in
+                (200..330).step_by(12).flat_map(|x| (4..400).step_by(8).map(move |y| (x, y)))
+            {
+                let asked = egui::Id::unique("asked to delete");
+                ctx.data_mut(|data| data.insert_temp(asked, about.clone()));
+                let mut layout = Layout::default();
+                let pos = pos2(x as f32, y as f32);
+                let button = |pressed| {
+                    let modifiers = Modifiers::NONE;
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
+                };
+                let events =
+                    [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]];
+                for events in events {
+                    let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(330.0, 600.0)));
+                    let input = egui::RawInput { screen_rect, events, ..Default::default() };
+                    ctx.run_ui(input, |ui| found.extend(panel(ui, &mut layout, &choices)))
+                        .textures_delta
+                        .clear();
+                }
+            }
+        }
+        for name in ["Pink.png", "Blue.png"] {
+            assert!(found.contains(&Request::DeleteLayout(name.into())), "{name}");
+        }
+        assert!(found.contains(&Request::DeleteSticker("Logo.png".into())));
     }
 
     #[test]

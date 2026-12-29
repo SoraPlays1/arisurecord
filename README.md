@@ -11,7 +11,7 @@ Shows your capture card's picture and sound on your PC, and nothing else. It is 
 - Can sharpen the picture, change its colors, or make it look like an old TV
 - Shows your webcam or VTube Studio model with the game, and fits the game into your own stream layout
 - Lets you put your own pictures on the screen, such as a logo or a drawing
-- Records clips with sound, of the game, a whole screen or any window
+- Records clips with sound and your voice, of the game, a whole screen or any window
 - Updates itself with one click
 
 It does not broadcast to Twitch or YouTube.
@@ -48,7 +48,13 @@ The finished program is `target\release\arisuviewer.exe`. It is a single file th
 
 ## Use it
 
-Move the mouse to see the controls. From left to right they choose the card, the picture mode and the sound input, then effects, layout, clips, record, mute, volume and full screen.
+Move the mouse to see the controls. They lie at the bottom of the window as three playing cards, and hide again when the mouse rests, so friends in Discord only see the game:
+
+- **Picture:** your capture card, the picture mode, your camera, layout and pictures, and the effects.
+- **Sound:** the game and your microphone. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel to choose another input.
+- **Controls:** recording, clips and full screen.
+
+In a narrow window you see one card at a time. Click a title to switch.
 
 | Key | Action |
 |---|---|
@@ -63,13 +69,13 @@ Move the mouse to see the controls. From left to right they choose the card, the
 
 ### Change how the picture looks
 
-Click **Effects** and pick a look: **Crisp**, **Vivid**, **Cinematic**, **Dreamy** or **Retro TV**. Move the sliders to adjust it or to make your own. The app remembers your choice, and friends in Discord see it too.
+Click **Effects** on the Picture card and pick a look: **Crisp**, **Vivid**, **Cinematic**, **Dreamy** or **Retro TV**. Move the sliders to adjust it or to make your own. The app remembers your choice, and friends in Discord see it too.
 
 These effects work like ReShade's, but they are built in, so ReShade presets cannot be loaded. ReShade effects that need depth, such as added shadows, are not possible with a capture card, because it only sends the finished picture.
 
 ### Add your webcam or VTube Studio model
 
-1. Click **Layout** and choose your webcam or **VTube Studio (Spout2)**.
+1. Click **Camera, layout and pictures** and choose your webcam or **VTube Studio (Spout2)**.
 2. Drag the camera to where you want it. It sticks to the edges when it comes close. To jump to a corner, an edge or the middle, click a spot in the small grid instead.
 3. Move the **Size** slider. Tick **Keep the camera off the game** if the game should shrink to make room.
 
@@ -79,32 +85,36 @@ For VTube Studio, turn on **Spout2** in its settings. To see only your model, ch
 
 ### Use your own stream layout
 
-Click **Layout**, then **Add a layout…**, and choose a picture. A PNG of 1920 × 1080 works best, and JPG and WebP work too.
+Click **Camera, layout and pictures**, then **Add a layout…**, and choose a picture. A PNG of 1920 × 1080 works best, and JPG and WebP work too.
 
 - **With see-through windows:** the game fits itself into the largest one. Your camera goes into the one that is shaped most like a camera, and you can move it to another window or drag it anywhere.
 - **Without see-through windows:** the picture becomes the background, with the game on top.
 
-You can add as many layouts as you like and switch between them. **Open folder** shows them in Explorer, where you can rename, remove or share them. Moving pictures such as GIFs and videos are not supported.
+You can add as many layouts as you like and switch between them. To delete one, click the bin next to its name. **Open folder** shows them in Explorer, where you can rename or share them. Moving pictures such as GIFs and videos are not supported.
 
 ### Put pictures on the screen
 
-1. Click **Layout**, then **Add a picture…**, and choose a PNG, JPG or WebP. It appears on top of the game, your layout and your camera.
+1. Click **Camera, layout and pictures**, then **Add a picture…**, and choose a PNG, JPG or WebP. It appears on top of the game, your layout and your camera.
 2. Drag it to where you want it. It sticks to the edges when it comes close.
-3. Drag one of its corners to make it smaller or larger, or use its slider in the **Layout** menu.
+3. Drag one of its corners to make it smaller or larger, or use its slider in the same menu.
 
-You can add as many pictures as you like. Untick one to hide it, and tick it to bring it back in the same place. When two of them overlap, **Front** puts one on top of the others. To remove a picture for good, untick it, click **Open folder** under the pictures and delete its file.
+You can add as many pictures as you like. Untick one to hide it, and tick it to bring it back in the same place. When two of them overlap, **Front** puts one on top of the others. To delete one, click the bin next to its name.
+
+Deleted pictures and layouts go to the Windows Recycle Bin, so you can still get them back from there.
 
 A PNG keeps its see-through parts, and the mouse reaches through them to what is behind. A see-through PNG of 1920 × 1080, such as a frame, covers the whole screen from the start.
 
 ### Make clips
 
-Click **Clips** and choose what to record:
+Click **Clip settings** and choose what to record:
 
 - **Arisuviewer:** the game with your camera, layout and pictures, but without the menus. The sound is the game's, even while you have it muted.
 - **A screen:** everything you see on it, with everything your PC plays, including your friends' voices in Discord.
 - **A window**, such as your browser: only that window, with only the sound of its program.
 
-Your microphone is not recorded.
+Your microphone is added to each of them. To leave it out, click the microphone on the Sound card. You can do that during a recording too.
+
+Arisuviewer only listens to your microphone while it records, while **Keep the last moments ready** is ticked, and while you choose a microphone. Your voice only goes into clips. Arisuviewer never plays it, so friends in Discord hear you through Discord alone.
 
 There are two ways to make a clip, and you can use both:
 
@@ -130,6 +140,10 @@ Friends hear what Arisuviewer plays, so muting Arisuviewer probably mutes it for
 | VTube Studio does not appear | Turn on Spout2 in VTube Studio. On a laptop with two graphics chips, make both programs use the same one in **Settings > System > Display > Graphics**. |
 | My model has a colored background | In VTube Studio, choose the **Color Picker** background and turn on **Transparent in capture**. |
 | The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
+| My voice is not in my clips | Speak while you record and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
+| "Windows is blocking your microphone" | In Windows, open **Settings > Privacy & security > Microphone** and allow desktop apps to use it. |
+| My headset sounds worse while I record | Many Bluetooth headsets do that while their microphone is in use. Choose another microphone, or leave yours out. |
+| The game echoes in my clips | Your microphone hears your speakers. Wear headphones. |
 | A clip of a window is black | Some programs, such as film services, do not allow recording. |
 | A clip of a window has no sound | On older versions of Windows 10 one program cannot be heard on its own. Record the whole screen instead. |
 | There is a yellow line around a window or screen while it is recorded | Windows 10 draws it to show that something is being recorded. |

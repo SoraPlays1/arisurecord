@@ -54,10 +54,10 @@ impl From<&Card> for SavedCard {
     }
 }
 
-/// Which sound input to play.
+/// Which sound input to use.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoundChoice {
-    /// The one built into the card.
+    /// For the game the one built into the card, and for the voice the one Windows uses.
     #[default]
     Auto,
     Input {
@@ -124,10 +124,35 @@ pub fn find_sound<'a>(
 ) -> Option<&'a Sound> {
     match choice {
         SoundChoice::Auto => built_in_sound(card?, sounds),
-        SoundChoice::Input { name, id } => {
-            sounds.iter().find(|s| s.id == *id).or_else(|| sounds.iter().find(|s| s.name == *name))
-        }
+        SoundChoice::Input { name, id } => find_input(name, id, sounds),
     }
+}
+
+/// The microphone to use, if it is plugged in. `preferred` are the inputs that Windows itself uses.
+///
+/// Windows may well use the card for recording. The game would then be heard twice.
+pub fn find_microphone<'a>(
+    choice: &SoundChoice,
+    preferred: &[String],
+    card: Option<&Card>,
+    game: Option<&Sound>,
+    sounds: &'a [Sound],
+) -> Option<&'a Sound> {
+    if let SoundChoice::Input { name, id } = choice {
+        return find_input(name, id, sounds);
+    }
+    let of_card = card.and_then(|card| card.container);
+    let mut others = sounds
+        .iter()
+        .filter(|sound| of_card.is_none() || sound.container != of_card)
+        .filter(|sound| game.is_none_or(|game| game.id != sound.id));
+    let usual = preferred.iter().find_map(|id| others.clone().find(|sound| sound.id == *id));
+    // Without one, only a single input is beyond doubt. Another one may be anything.
+    usual.or_else(|| others.next().filter(|_| others.next().is_none()))
+}
+
+fn find_input<'a>(name: &str, id: &str, sounds: &'a [Sound]) -> Option<&'a Sound> {
+    sounds.iter().find(|s| s.id == id).or_else(|| sounds.iter().find(|s| s.name == name))
 }
 
 /// The `vid_xxxx&pid_xxxx` part of a device link.
@@ -319,6 +344,30 @@ mod tests {
         let card = card("USB3 Video", USB3_PORT, 2);
         assert_eq!(find_sound(&SoundChoice::Auto, Some(&card), &sounds), Some(&sounds[1]));
         assert_eq!(find_sound(&SoundChoice::Auto, None, &sounds), None);
+    }
+
+    #[test]
+    fn game_is_never_taken_for_the_voice() {
+        let card = card("USB3 Video", USB3_PORT, 2);
+        let mut sounds =
+            vec![sound("Digital", "card", 2), sound("Mic", "mic", 7), sound("Mix", "mix", 8)];
+        let find =
+            |choice: &SoundChoice, preferred: &[&str], game: Option<usize>, sounds: &[Sound]| {
+                let preferred: Vec<String> = preferred.iter().map(|id| id.to_string()).collect();
+                let game = game.map(|i| &sounds[i]);
+                find_microphone(choice, &preferred, Some(&card), game, sounds).map(|s| s.id.clone())
+            };
+        let auto = SoundChoice::Auto;
+        assert_eq!(find(&auto, &["mix", "mic"], None, &sounds).as_deref(), Some("mix"));
+        // The first one is the card, and then the first one is what people play the game through.
+        assert_eq!(find(&auto, &["card", "mic"], None, &sounds).as_deref(), Some("mic"));
+        assert_eq!(find(&auto, &["mix", "mic"], Some(2), &sounds).as_deref(), Some("mic"));
+        assert_eq!(find(&auto, &["card"], None, &sounds), None, "either could be right");
+        let chosen = SoundChoice::Input { name: "Mix".into(), id: "old".into() };
+        assert_eq!(find(&chosen, &["mic"], None, &sounds).as_deref(), Some("mix"));
+        sounds.pop();
+        assert_eq!(find(&auto, &["card"], None, &sounds).as_deref(), Some("mic"));
+        assert_eq!(find(&chosen, &["mic"], None, &sounds), None, "a chosen one is not replaced");
     }
 
     #[test]

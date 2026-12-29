@@ -1,0 +1,184 @@
+//! A sound people can see and change: its name, a row of hearts that shows how loud it is now, a
+//! button that switches it off, a volume slider, and a menu.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Button, Layout, Popup, PopupCloseBehavior, Rect, RichText, Sense, Slider, Stroke,
+    TextWrapMode, pos2, vec2,
+};
+
+use crate::theme::{self, Icon, Suit};
+
+/// Where the hearts begin, in decibels below the loudest possible sound. People cannot hear much less.
+const QUIETEST: f32 = -60.0;
+/// How fast the hearts go out after a loud moment, in decibels a second.
+const FALLS: f32 = 24.0;
+/// How long the heart of the loudest moment stays lit.
+const MARK_STAYS: Duration = Duration::from_millis(1500);
+/// Where it gets loud, and where it is about to distort.
+const LOUD: [f32; 2] = [-20.0, -9.0];
+
+/// How loud something is, moving calmly enough to be read.
+pub struct Level {
+    now: f32,
+    mark: f32,
+    marked: Instant,
+    updated: Instant,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { now: QUIETEST, mark: QUIETEST, marked: now, updated: now }
+    }
+}
+
+impl Level {
+    /// `peak` is the loudest sample since the last time, from 0 to 1.
+    pub fn update(&mut self, peak: f32, time: Instant) {
+        let passed = time.saturating_duration_since(self.updated).as_secs_f32();
+        self.updated = time;
+        let peak = (20.0 * peak.log10()).clamp(QUIETEST, 0.0);
+        self.now = peak.max(self.now - FALLS * passed).max(QUIETEST);
+        if self.now >= self.mark || time.saturating_duration_since(self.marked) > MARK_STAYS {
+            (self.mark, self.marked) = (self.now, time);
+        }
+    }
+}
+
+pub struct Strip<'a> {
+    pub name: &'a str,
+    pub icon: Icon,
+    /// What it is or does, in a few words.
+    pub about: &'a str,
+    /// Shown in place of `about` when something is wrong.
+    pub problem: Option<&'a str>,
+    pub on: bool,
+    /// What the button does now.
+    pub switch: &'a str,
+    pub volume: f32,
+    pub loudest: f32,
+    pub level: &'a Level,
+}
+
+/// What the person did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Switch,
+    Volume(f32),
+}
+
+/// Shows one sound. Also returns whether its menu is open.
+pub fn strip(
+    ui: &mut egui::Ui,
+    strip: &Strip,
+    menu: impl FnOnce(&mut egui::Ui),
+) -> (Option<Change>, bool) {
+    let mut change = None;
+    let spacing = ui.spacing_mut();
+    spacing.interact_size.y = 16.0;
+    spacing.button_padding = vec2(4.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.label(strip.name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let small = |text: &str| RichText::new(text).size(12.0);
+            ui.label(small(&format!("{:.0}%", strip.volume * 100.0)));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+                match strip.problem {
+                    Some(problem) => ui.label(small(problem).color(theme::WARNING)),
+                    None => ui.label(small(strip.about).color(theme::FAINT)),
+                }
+            });
+        });
+    });
+    meter(ui, strip.level, strip.on);
+    ui.spacing_mut().interact_size.y = 20.0;
+    let open = ui.horizontal(|ui| {
+        let size = vec2(28.0, 20.0);
+        let color = if strip.on { theme::INK } else { theme::FAINT };
+        let button = Button::new(strip.icon.text(ui.ctx()).color(color)).min_size(size);
+        let button = ui.add(button).on_hover_text(strip.switch);
+        if !strip.on {
+            let cross = Rect::from_center_size(button.rect.center(), vec2(16.0, 13.0));
+            let line = Stroke::new(2.0, theme::QUEEN);
+            ui.painter().line_segment([cross.left_bottom(), cross.right_top()], line);
+        }
+        if button.clicked() {
+            change = Some(Change::Switch);
+        }
+
+        ui.spacing_mut().slider_width =
+            (ui.available_width() - size.x - ui.spacing().item_spacing.x).max(40.0);
+        let mut percent = (strip.volume * 100.0).round();
+        let slider = Slider::new(&mut percent, 0.0..=strip.loudest * 100.0).show_value(false);
+        let slider = ui.add(slider).on_hover_text("Volume");
+        // On the slider's own round handle.
+        let ends = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
+        let at = pos2(egui::lerp(ends, strip.volume / strip.loudest), slider.rect.center().y + 0.5);
+        Suit::Heart.paint(ui.painter(), at, 9.0, theme::QUEEN);
+        if slider.changed() {
+            change = Some(Change::Volume(percent / 100.0));
+        }
+
+        let button = ui
+            .add(Button::new(Icon::Settings.text(ui.ctx())).min_size(size))
+            .on_hover_text("Choose the input");
+        Popup::from_toggle_button_response(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.reset_style();
+                menu(ui);
+            })
+            .is_some()
+    });
+    (change, open.inner)
+}
+
+/// A row of hearts that light up as it gets louder.
+fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
+    let painter = ui.painter();
+    let count = (area.width() / 13.0).floor().max(1.0);
+    let marked = (1.0 - level.mark / QUIETEST) * count;
+    for i in 0..count as i32 {
+        let share = i as f32 / count;
+        let decibels = QUIETEST * (1.0 - share);
+        let lit = level.now > decibels || (marked > 0.0 && i == (marked.ceil() as i32 - 1));
+        let color = match (lit, on) {
+            (false, _) => theme::EMPTY,
+            (true, false) => theme::WILTED,
+            (true, true) => theme::PETALS[LOUD.iter().filter(|&&loud| decibels >= loud).count()],
+        };
+        // Between two pixels, small hearts would look different from each other.
+        let x = painter.round_to_pixel_center(area.left() + (share + 0.5 / count) * area.width());
+        let center = pos2(x, painter.round_to_pixel_center(area.center().y));
+        Suit::Heart.paint(painter, center, 11.0, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_jumps_up_and_falls_slowly() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut level = Level { updated: start, marked: start, ..Level::default() };
+        level.update(0.0, after(10));
+        assert_eq!((level.now, level.mark), (QUIETEST, QUIETEST));
+        level.update(0.5, after(20));
+        assert!((level.now + 6.02).abs() < 0.01);
+        level.update(0.0, after(520));
+        assert!((level.now + 18.02).abs() < 0.01, "{}", level.now);
+        assert!((level.mark + 6.02).abs() < 0.01, "the mark stays");
+        level.update(0.0, after(1600));
+        assert_eq!(level.mark, level.now, "the mark comes down in the end");
+        level.update(0.0, after(9000));
+        assert_eq!(level.now, QUIETEST);
+        level.update(3.0, after(9010));
+        assert_eq!(level.now, 0.0);
+    }
+}

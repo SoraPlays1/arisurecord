@@ -4,7 +4,7 @@
 //! video's size and turns it into NV12, which is what video encoders want.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -286,6 +286,12 @@ pub fn run(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    // When the last thread that uses COM ends, Windows unloads the code that captures, even while
+    // threads of its own still run in it. This keeps it loaded until the app closes.
+    static KEEP_LOADED: Once = Once::new();
+    KEEP_LOADED.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
     let Some(item) = item(subject) else { return Ok(End::Gone) };
     let card = Card::open()?;
     let arrived = Arc::new(Event::new()?);

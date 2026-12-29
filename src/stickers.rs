@@ -180,8 +180,8 @@ impl Art {
 pub struct Album {
     library: Library<Art>,
     loaded: HashMap<PathBuf, Loaded>,
-    /// Why the last picture could not be added.
-    not_added: Option<String>,
+    /// Why the last picture could not be added or deleted.
+    failed: Option<String>,
 }
 
 /// A shown picture. Everything is empty while it is still loading.
@@ -196,13 +196,19 @@ struct Loaded {
 impl Album {
     pub fn new(folder: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let library = Library::new(folder, "Choose a picture", Art::load, wake);
-        Self { library, loaded: HashMap::new(), not_added: None }
+        Self { library, loaded: HashMap::new(), failed: None }
     }
 
     /// Lets the person choose a picture, which then becomes a sticker.
     pub fn add(&mut self) {
-        self.not_added = None;
+        self.failed = None;
         self.library.add();
+    }
+
+    /// Moves a picture to the Recycle Bin. Its sticker goes as soon as that has worked.
+    pub fn delete(&mut self, name: PathBuf) {
+        self.failed = None;
+        self.library.delete(name);
     }
 
     /// The file names of all pictures that were ever added, in alphabetical order.
@@ -219,7 +225,7 @@ impl Album {
             let problem = loaded.problem.as_ref()?;
             Some(format!("{}: {problem}", name.display()))
         });
-        self.not_added.clone().or(broken)
+        self.failed.clone().or(broken)
     }
 
     /// Loads the pictures that are shown and forgets the others. Returns whether one was added.
@@ -236,7 +242,8 @@ impl Album {
                     }
                     added = true;
                 }
-                Event::NotAdded(problem) => self.not_added = Some(problem),
+                Event::Deleted(name) => stickers.retain(|sticker| sticker.name != name),
+                Event::Failed(problem) => self.failed = Some(problem),
                 Event::Opened(name, art) => self.opened(gpu, name, art, stickers),
             }
         }

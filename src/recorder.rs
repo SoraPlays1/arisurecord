@@ -23,7 +23,7 @@ use crate::clips::{self, Clips};
 use crate::clock::{self, SECOND};
 use crate::encoder::{Encoder, MediaFoundation, Packet};
 use crate::pc_sound::{self, Sounds};
-use crate::track::Track;
+use crate::track::Mix;
 
 /// Sound reaches this app a little after it was heard, so the end of a clip waits for it.
 const SOUND_COMES_WITHIN: i64 = SECOND * 15 / 100;
@@ -53,10 +53,20 @@ pub enum Event {
 enum Input {
     Picture(Frame),
     Sound(i64, Vec<f32>),
+    /// What the microphone heard.
+    Voice(i64, Vec<f32>),
     Ended(Result<End>),
-    Record { folder: PathBuf, at: i64 },
-    Stop { at: i64 },
-    SaveLast { folder: PathBuf, at: i64 },
+    Record {
+        folder: PathBuf,
+        at: i64,
+    },
+    Stop {
+        at: i64,
+    },
+    SaveLast {
+        folder: PathBuf,
+        at: i64,
+    },
     Keep(Option<i64>),
     Quit,
 }
@@ -82,7 +92,8 @@ struct Session {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Where pictures and sound of the viewer go, because no one else can capture those.
+/// Where the viewer's pictures and sound go, because no one else can capture those, and the
+/// person's voice.
 #[derive(Clone)]
 pub struct Feed {
     pub id: u64,
@@ -110,6 +121,13 @@ impl Feed {
         let inbox = self.inbox.clone();
         Box::new(move |time, sound| {
             let _ = inbox.send(Input::Sound(time, sound.to_vec()));
+        })
+    }
+
+    pub fn voice_listener(&self) -> Listener {
+        let inbox = self.inbox.clone();
+        Box::new(move |time, sound| {
+            let _ = inbox.send(Input::Voice(time, sound.to_vec()));
         })
     }
 }
@@ -179,12 +197,18 @@ impl Recorder {
 
     /// Where to send the viewer's pictures and sound while they are being recorded.
     pub fn viewer(&self) -> Option<Feed> {
-        // The end of a clip is still needed after its session was told to close.
-        let sessions = self.session.iter().chain(self.closing.iter().rev());
-        sessions
-            .filter(|session| session.subject == Subject::Viewer && session.is_running())
-            .map(|session| session.feed.clone())
-            .next()
+        self.running().find(|s| s.subject == Subject::Viewer).map(|session| session.feed.clone())
+    }
+
+    /// Where to send the person's voice while anything is being recorded.
+    pub fn voice(&self) -> Option<Feed> {
+        self.running().next().map(|session| session.feed.clone())
+    }
+
+    /// The newest session first. The end of a clip is still needed after its session was told to
+    /// close.
+    fn running(&self) -> impl Iterator<Item = &Session> {
+        self.session.iter().chain(self.closing.iter().rev()).filter(|session| session.is_running())
     }
 
     /// What has happened since the last call.
@@ -271,7 +295,7 @@ struct Worker {
     /// The time of the picture that was encoded last.
     last: i64,
     key_wanted: bool,
-    track: Track,
+    sound: Mix,
     recording: Option<Recording>,
     save: Option<(PathBuf, i64)>,
     jobs: Vec<JoinHandle<()>>,
@@ -294,7 +318,7 @@ impl Worker {
             newest: None,
             last: 0,
             key_wanted: false,
-            track: Track::default(),
+            sound: Mix::default(),
             recording: None,
             save: None,
             jobs: Vec::new(),
@@ -346,14 +370,15 @@ impl Worker {
             self.look_around(clock::now())?;
             match next {
                 Ok(Input::Picture(frame)) if frame.time < self.since => {}
-                Ok(Input::Sound(time, _)) if time < self.since => {}
+                Ok(Input::Sound(time, _) | Input::Voice(time, _)) if time < self.since => {}
                 Ok(Input::Picture(frame)) => {
                     // Never backwards, even if an old picture was used again in the meantime.
                     let time = frame.time.max(self.last + SECOND / 250);
                     self.encode(&frame, time)?;
                     self.newest = Some(frame);
                 }
-                Ok(Input::Sound(time, sound)) => self.track.push(time, &sound),
+                Ok(Input::Sound(time, sound)) => self.sound.push(time, &sound),
+                Ok(Input::Voice(time, sound)) => self.sound.push_voice(time, &sound),
                 Ok(Input::Record { folder, at }) => {
                     self.key_wanted = true;
                     let recording = Recording { folder, from: at, until: None, file: None };
@@ -404,7 +429,7 @@ impl Worker {
             self.report(Event::Ended("The recording ended when your PC went to sleep.".into()));
         }
         self.since = now;
-        self.track = Track::default();
+        self.sound = Mix::default();
         self.packets.clear();
         self.newest = None;
         self.key_wanted = true;
@@ -414,7 +439,7 @@ impl Worker {
     /// Makes up for a source that sends nothing because nothing changes.
     fn fill_gaps(&mut self) -> Result<()> {
         let now = clock::now();
-        self.track.silent_until(now - SILENT_AFTER);
+        self.sound.silent_until(now - SILENT_AFTER);
         if now - self.last > REPEAT_AFTER
             && let Some(newest) = self.newest.take()
         {
@@ -451,7 +476,7 @@ impl Worker {
         }
         let first_picture = self.packets.front().map_or(oldest, |packet| packet.time);
         // A recording reads its sound soon after it was heard.
-        self.track.forget_before(first_picture.min(now - 3 * SECOND));
+        self.sound.forget_before(first_picture.min(now - 3 * SECOND));
         Ok(())
     }
 
@@ -508,18 +533,18 @@ impl Worker {
         let Some((_, file)) = self.recording.as_mut().and_then(|r| r.file.as_mut()) else {
             return Ok(());
         };
-        let Some(first) = self.track.frame_at(file.start()) else { return Ok(()) };
+        let Some(first) = self.sound.frame_at(file.start()) else { return Ok(()) };
         let from = first + file.frames();
         // An end that is known is filled up with silence. Otherwise only real sound counts.
         let to = match until {
-            i64::MAX => self.track.end(),
-            _ => self.track.frame_at(until).unwrap_or(from),
+            i64::MAX => self.sound.end(),
+            _ => self.sound.frame_at(until).unwrap_or(from),
         };
-        if to - from >= least.max(1) { file.sound(&self.track.read(from, to)) } else { Ok(()) }
+        if to - from >= least.max(1) { file.sound(&self.sound.read(from, to)) } else { Ok(()) }
     }
 
     fn end_recording(&mut self, until: i64) -> Result<()> {
-        self.track.silent_until(until);
+        self.sound.silent_until(until);
         self.write_sound(1, until)?;
         let Some(recording) = self.recording.take() else { return Ok(()) };
         let Some((path, file)) = recording.file else {
@@ -549,9 +574,9 @@ impl Worker {
         let packets: Vec<Arc<Packet>> =
             self.packets.iter().skip(begin).filter(|packet| packet.time <= at).cloned().collect();
         let Some(start) = packets.first().map(|packet| packet.time) else { return };
-        self.track.silent_until(at);
-        let frame = |time| self.track.frame_at(time).unwrap_or(0);
-        let sound = self.track.read(frame(start), frame(at));
+        self.sound.silent_until(at);
+        let frame = |time| self.sound.frame_at(time).unwrap_or(0);
+        let sound = self.sound.read(frame(start), frame(at));
         let (label, kind) = (self.label.clone(), Kind(kind));
         self.finish_later(move || {
             let kind = kind;
@@ -788,6 +813,17 @@ mod tests {
         }
     }
 
+    /// Talks into a made-up microphone: one long tone, `from` until `to`.
+    fn talk(feed: &Feed, from: i64, to: i64) {
+        let mut voice = feed.voice_listener();
+        for time in (from..to).step_by(10 * MS as usize) {
+            while clock::now() < time + 10 * MS {
+                thread::sleep(Duration::from_millis(1));
+            }
+            voice(time, &[0.1; 960]);
+        }
+    }
+
     fn wait_for(recorder: &mut Recorder) -> Event {
         let start = Instant::now();
         loop {
@@ -845,6 +881,35 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         recorder.refresh(&clips);
         assert!(recorder.viewer().is_none());
+    }
+
+    #[test]
+    fn voice_is_in_the_clip_when_it_was_spoken() {
+        let _turn = turn();
+        let folder = Folder::new("voice");
+        let clips = Clips { folder: Some(folder.0.clone()), ..Clips::default() };
+        let mut recorder = Recorder::new(|| ());
+        recorder.start(&clips);
+        let (game, voice) = (recorder.viewer().unwrap(), recorder.voice().unwrap());
+        let start = clock::now();
+        // The microphone is switched on halfway, and off again before the end.
+        let speaker = thread::spawn(move || talk(&voice, start + 703 * MS, start + 1503 * MS));
+        play(&game, start, 2200 * MS);
+        speaker.join().unwrap();
+        recorder.stop();
+        let content = saved(&mut recorder);
+        check_sync(&content);
+        let at = |ms: i64| {
+            let first = (ms * 48 * 2) as usize;
+            let part = &content.sound[first..first + 960];
+            part.iter().map(|&s| i32::from(s)).sum::<i32>() / part.len() as i32
+        };
+        // 0.1 of the loudest there is, and nothing before and after. The game's own beep is over.
+        assert!((3000..3500).contains(&at(1000)), "{}", at(1000));
+        assert!((3000..3500).contains(&at(1450)), "{}", at(1450));
+        assert!(at(300).abs() < 100 && at(1800).abs() < 100, "{} {}", at(300), at(1800));
+        let begin = content.sound.chunks(2).skip(650 * 48).position(|s| s[0] > 1600).unwrap();
+        assert!((650 * 48 + begin as i64 - 703 * 48).abs() < 5 * 48, "{begin}");
     }
 
     #[test]
@@ -909,7 +974,7 @@ mod tests {
             let mut frame = pool.frame(SIZE, began + i * SECOND / 60).unwrap();
             frame.data.extend(picture(SIZE.0, SIZE.1, i as usize));
             worker.encode(&frame, frame.time).unwrap();
-            worker.track.push(frame.time, &[0.5; 1600]);
+            worker.sound.push(frame.time, &[0.5; 1600]);
         }
         assert!(!worker.packets.is_empty());
         worker.awake = began + SECOND;
@@ -917,7 +982,7 @@ mod tests {
         for job in worker.jobs.drain(..) {
             job.join().unwrap();
         }
-        assert!(worker.packets.is_empty() && worker.track.end() == 0);
+        assert!(worker.packets.is_empty() && worker.sound.end() == 0);
         let events = std::mem::take(&mut *events.lock().unwrap());
         assert!(events.iter().any(|event| matches!(event, Event::Ended(_))));
         let saved = events.iter().find_map(|event| match event {

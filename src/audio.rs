@@ -118,7 +118,7 @@ impl Audio {
             nudge: nudge.clone(),
             buffer: SyncBuffer::new(RATE),
             scratch: Vec::new(),
-            gain: 0.0,
+            gain: Gain::default(),
         };
         let thread = std::thread::Builder::new()
             .name("audio".into())
@@ -183,8 +183,21 @@ struct Engine {
     nudge: Arc<Event>,
     buffer: SyncBuffer,
     scratch: Vec<f32>,
-    /// Current loudness, which glides towards the wanted one to avoid clicks.
-    gain: f32,
+    gain: Gain,
+}
+
+/// Current loudness, which glides towards the wanted one to avoid clicks.
+#[derive(Default)]
+pub struct Gain(f32);
+
+impl Gain {
+    pub fn apply(&mut self, wanted: f32, sound: &mut [f32]) {
+        const STEP: f32 = 1.0 / (RATE as f32 * 0.01);
+        for frame in sound.as_chunks_mut::<2>().0 {
+            self.0 += (wanted - self.0).clamp(-STEP, STEP);
+            *frame = frame.map(|s| s * self.0);
+        }
+    }
 }
 
 impl Engine {
@@ -316,11 +329,7 @@ impl Engine {
         let volume = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
         // Squared, because ears hear loudness roughly that way: 50% should sound like half.
         let wanted = if self.shared.muted.load(Ordering::Relaxed) { 0.0 } else { volume * volume };
-        const STEP: f32 = 1.0 / (RATE as f32 * 0.01);
-        for frame in sound.as_chunks_mut::<2>().0 {
-            self.gain += (wanted - self.gain).clamp(-STEP, STEP);
-            *frame = frame.map(|s| s * self.gain);
-        }
+        self.gain.apply(wanted, sound);
     }
 }
 
@@ -430,15 +439,16 @@ impl Drop for Stream {
     }
 }
 
-struct Input {
-    sound: Sound,
-    stream: Stream,
-    capture: IAudioCaptureClient,
+/// A sound input that is open.
+pub struct Input {
+    pub sound: Sound,
+    pub stream: Stream,
+    pub capture: IAudioCaptureClient,
     level: IAudioEndpointVolume,
 }
 
 impl Input {
-    fn open(devices: &IMMDeviceEnumerator, sound: Sound) -> Result<Self> {
+    pub fn open(devices: &IMMDeviceEnumerator, sound: Sound) -> Result<Self> {
         unsafe {
             let id = HSTRING::from(&sound.id);
             let device = devices.GetDevice(&id)?;
@@ -450,7 +460,7 @@ impl Input {
         }
     }
 
-    fn is_muted(&self) -> bool {
+    pub fn is_muted(&self) -> bool {
         unsafe {
             self.level.GetMute().is_ok_and(|muted| muted.as_bool())
                 || self.level.GetMasterVolumeLevelScalar().is_ok_and(|level| level < SILENT)

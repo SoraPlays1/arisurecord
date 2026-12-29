@@ -56,6 +56,10 @@ _Avoid_: Recording, capture, replay, VOD
 What a Clip shows and lets people hear: the Viewer, a whole screen, or one window of another program.
 _Avoid_: Source, target, input
 
+**Voice**:
+What the user says into their microphone. It goes into a Clip on top of the Subject's sound, unless the user leaves it out. The Viewer never plays it, so it is not part of a Share.
+_Avoid_: Mic, commentary, talkback
+
 **Share**:
 Showing the Viewer to other people in a Discord call. It is not a Clip and not a public broadcast.
 _Avoid_: Stream, broadcast, go live

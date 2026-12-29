@@ -8,6 +8,7 @@ use crate::capture::{Screen, Subject, Window};
 use crate::clips::Clips;
 use crate::hotkeys;
 use crate::layout_menu::note;
+use crate::theme;
 
 /// What can be recorded now.
 #[derive(Default)]
@@ -16,6 +17,8 @@ pub struct Choices {
     pub windows: Vec<Window>,
     /// How long the recording has been going on, if there is one.
     pub recording: Option<Duration>,
+    /// Whether clips have the person's voice in them.
+    pub voice: bool,
 }
 
 /// Something the menu cannot do by itself.
@@ -30,7 +33,7 @@ pub enum Request {
 
 pub fn panel(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) -> Option<Request> {
     ui.set_max_width(330.0);
-    let tallest = ui.ctx().viewport_rect().height() - 110.0;
+    let tallest = theme::menu_height(ui.ctx());
     egui::ScrollArea::vertical()
         .max_height(tallest)
         .min_scrolled_height(tallest)
@@ -48,7 +51,7 @@ pub fn panel(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) -> Option<
 }
 
 fn subjects(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) {
-    ui.strong("What to record");
+    theme::heading(ui, "What to record");
     // Long titles of web pages are cut short.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     let mut picked = None;
@@ -87,17 +90,17 @@ fn subjects(ui: &mut egui::Ui, clips: &mut Clips, choices: &Choices) {
     ui.style_mut().wrap_mode = None;
     let help = match clips.subject {
         Subject::Viewer => {
-            "The game with your camera, layout and pictures, but without the menus. The sound is \
-             the game's."
+            "The game and its sound, with your camera, layout and pictures, but without the menus."
         }
         Subject::Screen(_) => "Everything you see on that screen and hear from this PC.",
         Subject::Window(_) => "Only that window, with only the sound of its program.",
     };
-    note(ui, help, false);
+    let voice = if choices.voice { "Your microphone is added." } else { "Your microphone is off." };
+    note(ui, &format!("{help} {voice}"), false);
 }
 
 fn record(ui: &mut egui::Ui, recording: Option<Duration>) -> Option<Request> {
-    ui.strong("Record");
+    theme::heading(ui, "Record");
     let (text, request) = match recording {
         None => ("Start recording (R)".to_owned(), Request::Start),
         Some(length) => (format!("Stop and save, {} (R)", clock_text(length)), Request::Stop),
@@ -108,7 +111,7 @@ fn record(ui: &mut egui::Ui, recording: Option<Duration>) -> Option<Request> {
 }
 
 fn last_moments(ui: &mut egui::Ui, clips: &mut Clips) -> Option<Request> {
-    ui.strong("Save what just happened");
+    theme::heading(ui, "Save what just happened");
     ui.checkbox(&mut clips.keep, "Keep the last moments ready");
     ui.add_enabled_ui(clips.keep, |ui| {
         ui.horizontal(|ui| {
@@ -131,7 +134,7 @@ fn last_moments(ui: &mut egui::Ui, clips: &mut Clips) -> Option<Request> {
 }
 
 fn folder(ui: &mut egui::Ui, clips: &Clips) -> Option<Request> {
-    ui.strong("Where clips are saved");
+    theme::heading(ui, "Where clips are saved");
     let folder = clips.folder();
     ui.label(RichText::new(folder.to_string_lossy()).size(12.0));
     ui.horizontal(|ui| {
@@ -144,7 +147,7 @@ fn folder(ui: &mut egui::Ui, clips: &Clips) -> Option<Request> {
 }
 
 /// Reads well after "the last".
-fn length_text(seconds: u32) -> String {
+pub fn length_text(seconds: u32) -> String {
     match seconds {
         60 => "minute".into(),
         120 => "2 minutes".into(),
@@ -208,7 +211,7 @@ mod tests {
             .map(|(i, title)| Window { handle: i as isize + 1, title: title.to_string() })
             .collect();
         let screens = crate::capture::screens();
-        let mut choices = Choices { screens, windows, recording: None };
+        let mut choices = Choices { screens, windows, recording: None, voice: true };
         let start = Clips { keep: true, ..Clips::default() };
         let (found, requests) = click_everywhere(&start, &choices);
         for window in &choices.windows {

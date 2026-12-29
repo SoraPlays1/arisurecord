@@ -24,6 +24,8 @@ pub struct Track {
     frames: VecDeque<Frame>,
     /// The number of the first frame that is still here.
     first: i64,
+    /// Whether the newest frame was really heard, rather than filled in.
+    heard: bool,
 }
 
 impl Track {
@@ -42,9 +44,11 @@ impl Track {
         self.origin.get_or_insert(time);
         let mut sound = sound.as_chunks::<2>().0;
         let late = self.frame_at(time).unwrap_or_default() - self.end();
-        if late > BREAK {
+        // After silence nobody hears a jump, so the sound goes exactly where it belongs.
+        let allowed = if self.heard { BREAK } else { 0 };
+        if late > allowed {
             self.silence(late);
-        } else if late < -BREAK {
+        } else if late < -allowed {
             sound = &sound[(-late as usize).min(sound.len())..];
         } else if late > JITTER
             && let Some(&last) = self.frames.back()
@@ -54,6 +58,7 @@ impl Track {
         } else if late < -JITTER {
             sound = sound.get(1..).unwrap_or_default();
         }
+        self.heard |= !sound.is_empty();
         let whole = |s: f32| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
         self.frames.extend(sound.iter().map(|frame| frame.map(whole)));
     }
@@ -69,16 +74,13 @@ impl Track {
 
     fn silence(&mut self, frames: i64) {
         self.frames.extend(std::iter::repeat_n([0; 2], frames as usize));
+        self.heard = false;
     }
 
-    /// The frames from number `from` up to `to`, interleaved. Those that are not here are silent.
-    pub fn read(&self, from: i64, to: i64) -> Vec<i16> {
-        (from..to)
-            .flat_map(|number| {
-                let at = usize::try_from(number - self.first).ok();
-                at.and_then(|at| self.frames.get(at)).copied().unwrap_or_default()
-            })
-            .collect()
+    /// The frame with this number. Those that are not here are silent.
+    fn frame(&self, number: i64) -> Frame {
+        let at = usize::try_from(number - self.first).ok();
+        at.and_then(|at| self.frames.get(at)).copied().unwrap_or_default()
     }
 
     pub fn forget_before(&mut self, time: i64) {
@@ -86,6 +88,64 @@ impl Track {
         let old = old.clamp(0, self.frames.len() as i64);
         self.frames.drain(..old as usize);
         self.first += old;
+    }
+}
+
+/// Everything a clip lets people hear: what it shows, with the person's voice on top.
+///
+/// Both tracks count their frames from the same moment, so a number means the same time in both.
+#[derive(Default)]
+pub struct Mix {
+    subject: Track,
+    voice: Track,
+}
+
+impl Mix {
+    /// Adds sound of what the clip shows.
+    pub fn push(&mut self, time: i64, sound: &[f32]) {
+        self.begin(time);
+        self.subject.push(time, sound);
+    }
+
+    /// Adds what the microphone heard.
+    pub fn push_voice(&mut self, time: i64, sound: &[f32]) {
+        self.begin(time);
+        self.voice.push(time, sound);
+    }
+
+    fn begin(&mut self, time: i64) {
+        self.subject.origin.get_or_insert(time);
+        self.voice.origin.get_or_insert(time);
+    }
+
+    pub fn frame_at(&self, time: i64) -> Option<i64> {
+        self.subject.frame_at(time)
+    }
+
+    /// The number of the first frame that is not complete yet.
+    pub fn end(&self) -> i64 {
+        self.subject.end().min(self.voice.end())
+    }
+
+    pub fn silent_until(&mut self, time: i64) {
+        self.begin(time);
+        self.subject.silent_until(time);
+        self.voice.silent_until(time);
+    }
+
+    /// The frames from number `from` up to `to`, interleaved. Those that are not here are silent.
+    pub fn read(&self, from: i64, to: i64) -> Vec<i16> {
+        (from..to)
+            .flat_map(|number| {
+                let (subject, voice) = (self.subject.frame(number), self.voice.frame(number));
+                [0, 1].map(|side| subject[side].saturating_add(voice[side]))
+            })
+            .collect()
+    }
+
+    pub fn forget_before(&mut self, time: i64) {
+        self.subject.forget_before(time);
+        self.voice.forget_before(time);
     }
 }
 
@@ -98,6 +158,39 @@ mod tests {
 
     fn piece(value: f32) -> Vec<f32> {
         vec![value; PIECE * 2]
+    }
+
+    impl Track {
+        fn read(&self, from: i64, to: i64) -> Vec<i16> {
+            (from..to).flat_map(|number| self.frame(number)).collect()
+        }
+    }
+
+    #[test]
+    fn voice_and_game_stay_together() {
+        let mut mix = Mix::default();
+        // The voice is a little ahead, starts later, and is louder than fits on top of the game.
+        for i in 0..100 {
+            mix.push(i * 10 * MS, &piece(0.5));
+            if i >= 30 {
+                mix.push_voice(i * 10 * MS + 3 * MS, &piece(if i < 60 { 0.25 } else { 0.9 }));
+            }
+        }
+        let heard = |ms: i64| mix.read(ms * 48, ms * 48 + 1)[0];
+        assert_eq!([heard(100), heard(302)], [16384; 2]);
+        assert_eq!([heard(304), heard(602)], [16384 + 8192; 2]);
+        assert_eq!(heard(700), i16::MAX);
+        assert_eq!(mix.end(), 48_000);
+        // What is not complete yet waits, until it is certain that the microphone is silent.
+        for i in 100..150 {
+            mix.push(i * 10 * MS, &piece(0.5));
+        }
+        assert_eq!(mix.end(), 1003 * 48);
+        mix.silent_until(1400 * MS);
+        assert_eq!(mix.end(), 1400 * 48);
+        assert_eq!(mix.read(1200 * 48, 1200 * 48 + 1), [16384; 2]);
+        mix.forget_before(1000 * MS);
+        assert_eq!(mix.read(1200 * 48, 1200 * 48 + 1), [16384; 2]);
     }
 
     #[test]
