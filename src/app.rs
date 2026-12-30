@@ -27,6 +27,7 @@ use crate::exhibit::Exhibit;
 use crate::files;
 use crate::gpu::{Screen, Sheet};
 use crate::hotkeys::Hotkeys;
+use crate::inset::{self, Inset};
 use crate::keys::{Action, Keys};
 use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange, fit, part};
 use crate::layout_menu::{self, Choices, Request};
@@ -34,7 +35,7 @@ use crate::library_page::{self, LibraryPage};
 use crate::microphone;
 use crate::mixer::{self, Level};
 use crate::modes::{Mode, menu_modes};
-use crate::mouse::{self, CORNERS, Hold};
+use crate::mouse::{self, CORNERS, Hold, Pictures};
 use crate::picture_folder::{Event, PictureFolder};
 use crate::recorder::{self, Feed, Recorder};
 use crate::settings_page::{self, SettingsPage, red};
@@ -50,7 +51,7 @@ const CONTROLS_STAY: f32 = 2.5;
 /// How long full screen says how to leave it again.
 const FULL_SCREEN_HINT_STAYS: Duration = Duration::from_secs(4);
 /// How tall the controls are.
-const CONTROLS_HEIGHT: f32 = 182.0;
+const CONTROLS_HEIGHT: f32 = 204.0;
 /// A window that is less wide than this shows one card with controls at a time.
 const ROOM_FOR_ALL: f32 = 780.0;
 /// If less than this would be left of the picture, the controls have no place of their own.
@@ -94,6 +95,9 @@ impl Settings {
     fn loaded(mut self) -> Self {
         self.volume = self.volume.clamp(0.0, 1.0);
         self.clips = self.clips.loaded();
+        // The card can only be open once, and the rest would be of no use twice.
+        let exhibit = &self.exhibit;
+        self.layout.inset.exhibit.take_if(|inset| inset == exhibit);
         let old = std::mem::take(&mut self.microphone);
         if old != microphone::Settings::default() {
             let source = Source::Microphone(old.choice);
@@ -148,6 +152,10 @@ pub struct App {
     handle: isize,
     settings: Settings,
     video: Video,
+    /// Whether the pictures of `video` are drawn as they come, which they always are.
+    at_once: Arc<AtomicBool>,
+    /// The second picture.
+    inset: Option<Inset>,
     audio: Audio,
     voices: Voices,
     /// How loud the game is.
@@ -223,23 +231,17 @@ impl App {
         };
         let handle = handle(cc);
         let in_clips = Arc::new(AtomicBool::new(false));
-        let new_picture = {
-            let (wake, in_clips) = (wake(), in_clips.clone());
-            move || {
-                wake();
-                if in_clips.load(Ordering::Relaxed) {
-                    draw_if_minimised(handle);
-                }
-            }
-        };
+        let at_once = Arc::new(AtomicBool::new(true));
         Ok(Self {
             handle,
             video: Video::start(
                 settings.exhibit.clone(),
                 settings.card.clone(),
                 settings.mode,
-                new_picture,
+                new_picture(&cc.egui_ctx, handle, &in_clips, &at_once),
             ),
+            at_once,
+            inset: None,
             audio: Audio::start(None, settings.volume, settings.muted, wake())?,
             voices: Voices::start(settings.voices.clone(), wake())?,
             level: Level::default(),
@@ -313,6 +315,7 @@ impl App {
             Action::FullScreen => {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(ctx)));
             }
+            Action::Swap => self.swap_pictures(),
             Action::Library => self.library_page.toggle(),
             Action::Settings => self.settings_page.toggle(),
             Action::Play | Action::Split | Action::Remove | Action::Undo | Action::Redo => {
@@ -418,14 +421,26 @@ impl App {
             });
         };
         row(ui, "Show", &mut |ui, width| self.show_menu(ui, width, status));
+        row(ui, "Also show", &mut |ui, width| {
+            if self.settings.layout.inset.exhibit.is_none() {
+                self.inset_menu(ui, width, status);
+                return;
+            }
+            let button = vec2(28.0, ui.spacing().interact_size.y);
+            self.inset_menu(ui, width - button.x - ui.spacing().item_spacing.x, status);
+            let icon = egui::Button::new(Icon::Swap.text(ui.ctx()));
+            let help = self.settings.keys.with_hint("Swap the two pictures", Action::Swap);
+            if ui.add_sized(button, icon).on_hover_text(help).clicked() {
+                self.swap_pictures();
+            }
+        });
+        let of_card = self.card_status(status);
         row(ui, "Picture mode", &mut |ui, width| {
             // Screens and windows have only the size they have.
-            ui.add_enabled_ui(self.settings.exhibit == Exhibit::Card, |ui| {
-                self.mode_menu(ui, width, status);
-            });
+            ui.add_enabled_ui(self.shows_card(), |ui| self.mode_menu(ui, width, &of_card));
         });
         ui.vertical_centered_justified(|ui| {
-            self.layout_menu(ui, status);
+            self.layout_menu(ui, &of_card);
             self.effects_menu(ui);
         });
     }
@@ -446,7 +461,7 @@ impl App {
             self.voices.add_button(ui, place, &status.sounds, game);
         }
         mixer::grid(ui, voices + usize::from(!has_title), |ui, i| match i {
-            0 if self.settings.exhibit == Exhibit::Card => self.game_sound(ui, status, sound),
+            0 if self.shows_card() => self.game_sound(ui, status, sound),
             _ if i == voices => {
                 let place =
                     Align2::CENTER_CENTER.align_size_within_rect(vec2(130.0, 24.0), ui.max_rect());
@@ -557,11 +572,14 @@ impl App {
 
     /// Listens to the voices, and tells about problems during a recording.
     fn refresh_voices(&mut self) {
+        let shows_card = self.shows_card();
         let problem = self.voices.refresh(voices::Around {
             feed: self.recorder.voices(),
             recording: self.recorder.recording().is_some(),
             subject: &self.settings.clips.subject,
-            captured: self.video.status().captured.as_ref(),
+            // Next to the card, whose sound clips have anyway, the other picture is like every other
+            // program on this PC.
+            captured: self.video.status().captured.as_ref().filter(|_| !shows_card),
             card: self.sound_card.clone(),
             game: self.audio.status().input,
             visible: self.controls_shown,
@@ -638,37 +656,128 @@ impl App {
                     if self.settings.card != card {
                         self.settings.card = card;
                         self.settings.mode = None;
-                        self.video.use_card(self.settings.card.clone(), None);
+                        self.use_card();
                     }
                     chosen = Some(Exhibit::Card);
                 }
             }
-
             let there = open_now(&mut self.clip_choices);
-            theme::heading(ui, "Whole screen");
-            for screen in &there.screens {
-                let this = Exhibit::Screen(screen.device.clone());
-                if ui.selectable_label(this == exhibit, &screen.name).clicked() {
-                    chosen = Some(this);
-                }
-            }
-            theme::heading(ui, "Open programs");
-            // Long titles of web pages are cut short.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for window in &there.windows {
-                let is_shown =
-                    status.captured.as_ref() == Some(&Subject::Window(window.clone())) && !of_card;
-                if ui.selectable_label(is_shown, &window.title).clicked() {
-                    chosen = Exhibit::window(window.clone());
-                }
-            }
-            if there.windows.is_empty() {
-                ui.label("No other programs are open.");
+            let captured = status.captured.as_ref();
+            if let Some(other) = other_exhibits(ui, there, &[], Some((&exhibit, captured))) {
+                chosen = Some(other);
             }
         });
-        if let Some(chosen) = chosen.filter(|chosen| *chosen != exhibit) {
+        if let Some(chosen) = chosen {
+            self.show(chosen);
+        }
+    }
+
+    /// Everything that can be shown in a box on top of the first picture.
+    fn inset_menu(&mut self, ui: &mut egui::Ui, width: f32, status: &video::Status) {
+        let shown = self.settings.layout.inset.exhibit.clone();
+        let card = self.sound_card.as_ref().map_or("Capture card", |card| &card.name).to_owned();
+        let mut name = match &shown {
+            None => "Nothing".into(),
+            Some(Exhibit::Card) => card.clone(),
+            Some(exhibit) => exhibit.name(),
+        };
+        if let Some(problem) = self.inset.as_ref().and_then(Inset::problem) {
+            name = format!("{name} ({problem})");
+        }
+        let captured = self.inset.as_ref().and_then(|inset| inset.status().captured);
+        let mut chosen = None;
+        menu(ui, "also show", width, &name, |ui| {
+            ui.set_max_width(330.0);
+            if ui.selectable_label(shown.is_none(), "Nothing").clicked() {
+                chosen = Some(None);
+            }
+            // What the first picture shows already is not offered.
+            let first = (&self.settings.exhibit, status.captured.as_ref());
+            if *first.0 != Exhibit::Card {
+                theme::heading(ui, "Capture card");
+                if ui.selectable_label(shown == Some(Exhibit::Card), card).clicked() {
+                    chosen = Some(Some(Exhibit::Card));
+                }
+            }
+            let there = open_now(&mut self.clip_choices);
+            let shown = shown.as_ref().map(|shown| (shown, captured.as_ref()));
+            if let Some(other) = other_exhibits(ui, there, &[first], shown) {
+                chosen = Some(Some(other));
+            }
+        });
+        let Some(chosen) = chosen else { return };
+        let inset = &mut self.settings.layout.inset;
+        if chosen.is_some() && inset.placed.is_none() {
+            let help = "Drag the new picture to where you want it, and drag its corners to change \
+                        its size.";
+            self.clip_news = Some((Instant::now(), ClipNews::Problem(help.into())));
+        }
+        inset.exhibit = chosen;
+    }
+
+    /// Shows something else as the first picture. If that is the second one, they change places.
+    fn show(&mut self, chosen: Exhibit) {
+        let captured = self.inset.as_ref().and_then(|inset| inset.status().captured);
+        let inset = self.settings.layout.inset.exhibit.as_ref();
+        if inset.is_some_and(|inset| inset.is(&chosen, captured.as_ref())) {
+            self.swap_pictures();
+        } else if self.settings.exhibit != chosen {
             self.settings.exhibit = chosen.clone();
             self.video.show(chosen);
+        }
+    }
+
+    fn swap_pictures(&mut self) {
+        let second = &mut self.settings.layout.inset.exhibit;
+        let (Some(inset), Some(second)) = (&mut self.inset, second) else {
+            let help = "There is only one picture. Choose another one next to Also show.";
+            self.tell(ClipNews::Problem(help.into()));
+            return;
+        };
+        // What the box shows now, even if something else was chosen a moment ago.
+        inset.show(second);
+        std::mem::swap(second, &mut self.settings.exhibit);
+        let mut first = second.clone();
+        inset.swap(&mut first, &mut self.video, &mut self.screen, &mut self.at_once);
+    }
+
+    /// Whether one of the pictures is of the screen that the window is on.
+    fn shows_itself(&self) -> bool {
+        let mut shown = [Some(&self.settings.exhibit), self.settings.layout.inset.exhibit.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|exhibit| match exhibit {
+                Exhibit::Screen(device) => Some(device),
+                _ => None,
+            })
+            .peekable();
+        shown.peek().is_some() && {
+            let own = capture::screen_of(self.handle);
+            shown.any(|device| own.as_ref() == Some(device))
+        }
+    }
+
+    /// Whether one of the pictures is that of the card.
+    fn shows_card(&self) -> bool {
+        self.settings.exhibit == Exhibit::Card || self.inset_shows_card()
+    }
+
+    fn inset_shows_card(&self) -> bool {
+        self.settings.layout.inset.exhibit == Some(Exhibit::Card)
+    }
+
+    /// What there is to know about the card. `first` is what is known about the first picture.
+    fn card_status(&self, first: &video::Status) -> video::Status {
+        let inset = self.inset.as_ref().filter(|_| self.inset_shows_card());
+        inset.map_or_else(|| first.clone(), Inset::status)
+    }
+
+    /// Tells both pictures which card to use, whichever of them shows it.
+    fn use_card(&self) {
+        let (card, mode) = (&self.settings.card, self.settings.mode);
+        self.video.use_card(card.clone(), mode);
+        if let Some(inset) = &self.inset {
+            inset.use_card(card.clone(), mode);
         }
     }
 
@@ -705,8 +814,7 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 // The card is free while something else is shown.
-                let of_card = self.settings.exhibit == Exhibit::Card;
-                let game = status.card.as_ref().filter(|_| of_card);
+                let game = status.card.as_ref().filter(|_| self.shows_card());
                 let webcams = status.cards.iter().filter(|card| game != Some(*card));
                 let mut cameras: Vec<CameraChoice> =
                     webcams.map(|card| CameraChoice::Webcam(card.into())).collect();
@@ -879,7 +987,7 @@ impl App {
         let live = self.video.status().phase == Phase::Live;
         // While the game runs, only its own pictures count, or moving the mouse would add more. A
         // program may stand still for minutes, but the camera on top of it does not.
-        let due = if live && self.settings.exhibit == Exhibit::Card {
+        let due = if self.card_sets_the_pace() {
             shown.is_some()
         } else {
             let (now, pace) = (clock::now(), &mut self.clip_pace);
@@ -980,6 +1088,32 @@ impl App {
         }
     }
 
+    /// Whether the card sends the first picture. It never stops, so all else can wait for it.
+    fn card_sets_the_pace(&self) -> bool {
+        self.settings.exhibit == Exhibit::Card && self.video.status().phase == Phase::Live
+    }
+
+    /// Starts and stops the second picture as chosen, and fetches what is new in it. Returns when that
+    /// arrived.
+    fn refresh_inset(&mut self, ctx: &egui::Context, gpu: &RenderState) -> Option<Instant> {
+        self.at_once.store(true, Ordering::Relaxed);
+        let Some(chosen) = &self.settings.layout.inset.exhibit else {
+            if let Some(inset) = self.inset.take() {
+                inset.stop(gpu);
+            }
+            return None;
+        };
+        let at_once = !self.card_sets_the_pace();
+        let inset = self.inset.get_or_insert_with(|| {
+            let flag = Arc::new(AtomicBool::new(at_once));
+            let wake = new_picture(ctx, self.handle, &self.in_clips, &flag);
+            let Settings { card, mode, .. } = &self.settings;
+            Inset::start(chosen.clone(), card.clone(), *mode, &gpu.device, flag, wake)
+        });
+        inset.show(chosen);
+        inset.refresh(gpu, at_once)
+    }
+
     /// Loads the chosen layout picture.
     fn refresh_layout(&mut self, gpu: &RenderState) {
         for event in self.layouts.events() {
@@ -1013,7 +1147,7 @@ impl App {
         arrange(window, game, camera, &self.settings.layout, self.frame.picture())
     }
 
-    /// Draws the layout, the game, the camera and the stickers.
+    /// Draws the layout, the game, the second picture, the camera and the stickers.
     fn draw(&self, painter: &egui::Painter, scene: &Scene, camera: Option<TextureId>, live: bool) {
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let show = |image, spot: Spot| {
@@ -1037,10 +1171,15 @@ impl App {
         if let Some(layout) = layout.filter(|_| has_openings) {
             show(layout, canvas);
         }
+        let pixels = painter.pixels_per_point();
+        let inset = self.inset.as_ref().and_then(Inset::view);
+        if let Some((inset, placed)) = inset.zip(self.settings.layout.inset.placed) {
+            let rect = placed.rect(inset.shape, scene);
+            show(inset.image(rect.width() * pixels), Spot { rect, clip: scene.canvas });
+        }
         if let Some((image, spot)) = camera.filter(|_| !scene.camera_behind) {
             show(image, spot);
         }
-        let pixels = painter.pixels_per_point();
         let stickers = &self.settings.layout.stickers;
         for (sticker, art) in stickers.iter().zip(self.album.arts(stickers)) {
             let rect = art.and_then(|art| mouse::sticker_rect(sticker, art, scene));
@@ -1051,14 +1190,15 @@ impl App {
         }
     }
 
-    /// Marks the sticker that the mouse is on, with a handle in each corner.
+    /// Marks what the mouse is on, with a handle in each corner.
     fn draw_handles(&self, painter: &egui::Painter, scene: &Scene, hold: Hold) {
-        let stickers = &self.settings.layout.stickers;
-        let arts = self.album.arts(stickers);
-        let marked = hold.sticker().and_then(|i| Some((stickers.get(i)?, (*arts.get(i)?)?)));
-        let Some((sticker, art)) = marked else { return };
-        let Some(rect) = mouse::sticker_rect(sticker, art, scene) else { return };
-        let seen = part(rect, art.shape.visible);
+        let layout = &self.settings.layout;
+        let arts = self.album.arts(&layout.stickers);
+        let inset = self.inset.as_ref().and_then(Inset::view).map(|view| view.shape);
+        let pictures = Pictures { camera: None, inset, arts: &arts };
+        let place = hold.thing().and_then(|thing| pictures.place(thing, scene, layout));
+        let Some((rect, visible)) = place else { return };
+        let seen = part(rect, visible);
         // A dark line outside the bright one, so that it can be seen on any game.
         let dark = Stroke::new(1.0, Color32::from_black_alpha(160));
         painter.rect_stroke(seen.expand(1.0), 0.0, dark, StrokeKind::Outside);
@@ -1073,7 +1213,7 @@ impl App {
     fn choose_mode(&mut self, mode: Option<Mode>) {
         if self.settings.mode != mode {
             self.settings.mode = mode;
-            self.video.use_card(self.settings.card.clone(), mode);
+            self.use_card();
         }
     }
 }
@@ -1086,6 +1226,11 @@ impl eframe::App for App {
                 shown = Some(picture.arrived);
                 self.screen.show(gpu, &picture, &self.settings.effects);
                 self.video.recycle(picture);
+            }
+            self.screen.refresh(gpu, &self.settings.effects);
+            let beside = self.refresh_inset(ctx, gpu);
+            if !self.card_sets_the_pace() {
+                shown = shown.or(beside);
             }
             self.refresh_camera(ctx, gpu);
             self.refresh_layout(gpu);
@@ -1106,9 +1251,9 @@ impl eframe::App for App {
         let status = self.video.status();
         let sound = self.audio.status();
         // The card's sound input changes with the card, and with the port it is plugged into.
-        self.sound_card = status.card.clone();
-        let of_card = self.settings.exhibit == Exhibit::Card;
-        let wanted = (of_card.then(|| self.settings.sound.clone()), status.card.clone());
+        self.sound_card = self.card_status(&status).card.or(self.sound_card.take());
+        let shows_card = self.shows_card();
+        let wanted = (shows_card.then(|| self.settings.sound.clone()), self.sound_card.clone());
         if self.played.as_ref() != Some(&wanted) {
             self.played = Some(wanted.clone());
             self.audio.play(wanted.0, wanted.1);
@@ -1164,8 +1309,14 @@ impl eframe::App for App {
         let (image, shape) = self.camera.as_ref().and_then(Camera::view).unzip();
         let mut scene = self.arrange(stage, shape);
         let layout = &mut self.settings.layout;
+        let inset = self.inset.as_ref().and_then(Inset::view).map(|view| view.shape);
+        if let Some(inset) = inset.filter(|_| layout.inset.placed.is_none()) {
+            let camera = scene.camera.zip(shape).map(|(spot, shape)| spot.seen(shape.visible));
+            layout.inset.placed = Some(inset::first_place(inset, &scene, camera));
+        }
         let arts = self.album.arts(&layout.stickers);
-        let hold = mouse::drag(&mouse, &mut self.held, &scene, shape, &arts, layout);
+        let pictures = Pictures { camera: shape, inset, arts: &arts };
+        let hold = mouse::drag(&mouse, &mut self.held, &scene, pictures, layout);
         if self.held.is_some() {
             scene = self.arrange(stage, shape);
         }
@@ -1183,15 +1334,13 @@ impl eframe::App for App {
             painter.text(middle, Align2::CENTER_BOTTOM, title, font(26.0), Color32::WHITE);
             let below = middle + vec2(0.0, 10.0);
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
-        } else if let Exhibit::Screen(device) = &self.settings.exhibit {
+        } else if active && self.shows_itself() {
             // Unlike the others this is no problem for some people, so it goes away by itself.
-            if active && capture::screen_of(self.handle).as_ref() == Some(device) {
-                let text = "Arisurecord is on the screen it shows, so it shows itself again and \
-                            again. Move it to another screen, or show a single program.";
-                notices_end =
-                    notice(&ctx, Id::unique("sound"), notices_end, text, |_| ()).bottom() + 8.0;
-            }
-        } else if let Some(text) = sound_notice(&sound).filter(|_| of_card) {
+            let text = "Arisurecord is on the screen it shows, so it shows itself again and \
+                        again. Move it to another screen, or show a single program.";
+            notices_end =
+                notice(&ctx, Id::unique("sound"), notices_end, text, |_| ()).bottom() + 8.0;
+        } else if let Some(text) = sound_notice(&sound).filter(|_| shows_card) {
             let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
                 if sound.input_muted && ui.button("Unmute").clicked() {
                     self.audio.unmute_input();
@@ -1257,6 +1406,27 @@ fn handle(cc: &eframe::CreationContext<'_>) -> isize {
     match cc.window_handle().map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
         _ => 0,
+    }
+}
+
+/// What to do about a new picture. If `at_once` is off, it waits a moment for the next picture of the
+/// game, so that one drawing shows both.
+fn new_picture(
+    ctx: &egui::Context,
+    window: isize,
+    in_clips: &Arc<AtomicBool>,
+    at_once: &Arc<AtomicBool>,
+) -> impl Fn() + Send + Sync + 'static {
+    let (ctx, in_clips, at_once) = (ctx.clone(), in_clips.clone(), at_once.clone());
+    move || {
+        if !at_once.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(CAMERA_WAITS);
+            return;
+        }
+        ctx.request_repaint();
+        if in_clips.load(Ordering::Relaxed) {
+            draw_if_minimised(window);
+        }
     }
 }
 
@@ -1403,6 +1573,54 @@ fn open_now(known: &mut Option<(Instant, clip_menu::Choices)>) -> &mut clip_menu
         *known = (Instant::now(), look_around());
     }
     &mut known.1
+}
+
+/// Something to show, and the window that was found for it.
+type Shown<'a> = (&'a Exhibit, Option<&'a Subject>);
+
+/// The screens and the windows of other programs, to choose one from. `shown` is what is chosen now.
+fn other_exhibits(
+    ui: &mut egui::Ui,
+    there: &clip_menu::Choices,
+    without: &[Shown],
+    shown: Option<Shown>,
+) -> Option<Exhibit> {
+    let is = |(exhibit, captured): &Shown, other: &Exhibit| exhibit.is(other, *captured);
+    let mut chosen = None;
+    let mut offer = |ui: &mut egui::Ui, name: &str, this: Exhibit| {
+        if without.iter().any(|without| is(without, &this)) {
+            return false;
+        }
+        let is_shown = shown.as_ref().is_some_and(|shown| is(shown, &this));
+        if ui.selectable_label(is_shown, name).clicked() && !is_shown {
+            chosen = Some(this);
+        }
+        true
+    };
+    theme::heading(ui, "Whole screen");
+    let mut any = false;
+    for screen in &there.screens {
+        any |= offer(ui, &screen.name, Exhibit::Screen(screen.device.clone()));
+    }
+    if !any {
+        ui.label("There is no other screen.");
+    }
+    theme::heading(ui, "Open programs");
+    // Long titles of web pages are cut short.
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    let mut any = false;
+    for window in &there.windows {
+        // The file of its program is only looked up for the one that is chosen.
+        let this = Exhibit::Window { file: String::new(), window: window.clone() };
+        any |= offer(ui, &window.title, this);
+    }
+    if !any {
+        ui.label("No other programs are open.");
+    }
+    match chosen? {
+        Exhibit::Window { window, .. } => Exhibit::window(window),
+        chosen => Some(chosen),
+    }
 }
 
 fn look_around() -> clip_menu::Choices {
@@ -1613,6 +1831,30 @@ mod tests {
         let Exhibit::Window { file, window } = read.exhibit else { panic!("not kept") };
         assert_eq!((file.as_str(), window.title.as_str()), ("game.exe", "A (game)"));
         assert_eq!(window.handle, 0, "another window may have this number next time");
+    }
+
+    #[test]
+    fn a_second_picture_is_remembered_but_never_the_same_one() {
+        let screen = || Some(Exhibit::Screen("one".into()));
+        let mut settings = Settings::default();
+        assert_eq!(settings.layout.inset.exhibit, None, "nobody has one from the start");
+        let at = Dragged { point: pos2(1.0, 1.0), at: pos2(0.9, 0.9) };
+        settings.layout.inset.exhibit = screen();
+        settings.layout.inset.placed = Some(Placed { size: 0.4, at });
+        let mut storage = Saved::default();
+        eframe::set_value(&mut storage, "settings", &settings);
+        let read: Settings = eframe::get_value(&storage, "settings").unwrap();
+        assert_eq!(read.clone().loaded(), settings);
+
+        // The card cannot be open twice.
+        for twice in [Some(Exhibit::Card), screen()] {
+            let mut wrong = read.clone();
+            wrong.exhibit = twice.clone().unwrap();
+            wrong.layout.inset.exhibit = twice;
+            let right = wrong.loaded();
+            assert_eq!(right.layout.inset.exhibit, None);
+            assert_eq!(right.layout.inset.placed, settings.layout.inset.placed);
+        }
     }
 
     /// The settings must survive being written and read again, or everything would be lost.

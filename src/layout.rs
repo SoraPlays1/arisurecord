@@ -7,6 +7,7 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::CameraChoice;
+use crate::inset::InsetChoice;
 use crate::picture_folder::{multiply_alpha, read_picture};
 use crate::stickers::Sticker;
 
@@ -139,6 +140,8 @@ pub struct Layout {
     pub picture: Option<PathBuf>,
     /// The last one lies on top of the others.
     pub stickers: Vec<Sticker>,
+    /// The second picture, on top of the first one.
+    pub inset: InsetChoice,
 }
 
 impl Layout {
@@ -179,6 +182,7 @@ impl Default for Layout {
             make_room: false,
             picture: None,
             stickers: Vec::new(),
+            inset: InsetChoice::default(),
         }
     }
 }

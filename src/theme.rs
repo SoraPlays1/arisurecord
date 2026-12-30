@@ -166,6 +166,7 @@ pub enum Icon {
     Redo,
     Play,
     Pause,
+    Swap,
 }
 
 impl Icon {
@@ -181,6 +182,7 @@ impl Icon {
             Self::Redo => ("\u{E7A6}", "↻"),
             Self::Play => ("\u{E768}", "▶"),
             Self::Pause => ("\u{E769}", "⏸"),
+            Self::Swap => ("\u{E8AB}", "🔁"),
         };
         match family(ctx, ICONS) {
             Some(family) => RichText::new(windows).family(family),

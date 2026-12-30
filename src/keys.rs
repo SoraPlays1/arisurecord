@@ -15,6 +15,7 @@ pub enum Action {
     Mute,
     Effects,
     FullScreen,
+    Swap,
     Library,
     Settings,
     Play,
@@ -26,13 +27,14 @@ pub enum Action {
 
 impl Action {
     /// These work wherever the person is in the app.
-    pub const EVERYWHERE: [Self; 8] = [
+    pub const EVERYWHERE: [Self; 9] = [
         Self::Record,
         Self::SaveReplay,
         Self::ReplayBuffer,
         Self::Mute,
         Self::Effects,
         Self::FullScreen,
+        Self::Swap,
         Self::Library,
         Self::Settings,
     ];
@@ -51,6 +53,7 @@ impl Action {
             Self::Mute => "Mute the game",
             Self::Effects => "Effects on or off",
             Self::FullScreen => "Full screen",
+            Self::Swap => "Swap the two pictures",
             Self::Library => "Open the library",
             Self::Settings => "Open the settings",
             Self::Play => "Play or pause",
@@ -63,7 +66,10 @@ impl Action {
 
     /// Whether it can also have a key that works while another program is in front.
     pub fn works_anywhere(self) -> bool {
-        matches!(self, Self::Record | Self::SaveReplay | Self::ReplayBuffer | Self::Mute)
+        matches!(
+            self,
+            Self::Record | Self::SaveReplay | Self::ReplayBuffer | Self::Mute | Self::Swap
+        )
     }
 
     /// What it is called in the settings file, which must never change.
@@ -75,6 +81,7 @@ impl Action {
             Self::Mute => "mute",
             Self::Effects => "effects",
             Self::FullScreen => "full screen",
+            Self::Swap => "swap pictures",
             Self::Library => "library",
             Self::Settings => "settings",
             Self::Play => "play",
@@ -198,6 +205,7 @@ impl Slot {
             (Action::Mute, false) => Shortcut::plain(Key::M),
             (Action::Effects, false) => Shortcut::plain(Key::E),
             (Action::FullScreen, false) => Shortcut::plain(Key::F11),
+            (Action::Swap, false) => Shortcut::plain(Key::X),
             (Action::Library, false) => Shortcut::plain(Key::L),
             (Action::Settings, false) => Shortcut::plain(Key::O),
             (Action::Play, false) => Shortcut::plain(Key::Space),
@@ -369,6 +377,7 @@ mod tests {
             (Key::M, Action::Mute),
             (Key::E, Action::Effects),
             (Key::F11, Action::FullScreen),
+            (Key::X, Action::Swap),
         ] {
             assert_eq!(press(&keys, key, none, false), [action]);
             assert_eq!(press(&keys, key, Modifiers::CTRL, false), []);

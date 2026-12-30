@@ -22,6 +22,7 @@ pub mod files;
 pub mod footage;
 pub mod gpu;
 pub mod hotkeys;
+pub mod inset;
 pub mod keys;
 pub mod layout;
 pub mod layout_menu;

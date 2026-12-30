@@ -16,6 +16,10 @@ _Avoid_: Stream, source, input
 What the Viewer shows: the Feed, a whole screen, or one window of another program. A screen or a window plays its own sound, so the Viewer only plays the sound of a Feed.
 _Avoid_: Source, input, scene
 
+**Inset**:
+A second Exhibit in a small box on top of the first one, such as a whole screen next to the Feed. The user decides where it goes and how large it is, and can let the two change places. The app's menu simply calls it the second picture.
+_Avoid_: Picture-in-picture, overlay, source
+
 **Viewer**:
 The window that shows the Exhibit on the user's own screen.
 _Avoid_: Preview, projector, player

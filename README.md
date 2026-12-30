@@ -6,7 +6,7 @@ Shows your capture card's picture and sound on your PC. It is a lightweight alte
 
 - Starts in the best 60 fps mode your card offers, with low delay
 - Plays the card's own sound through your Windows default output
-- Can show a whole screen or any open program instead of the card
+- Can show a whole screen or any open program instead of the card, or together with it
 - Comes back by itself when the card or your headphones reconnect
 - Keeps sound in step with the picture instead of letting it fall behind
 - Can sharpen the picture, change its colors, or make it look like an old TV
@@ -58,7 +58,7 @@ The finished program is `target\release\arisurecord.exe`. It is a single file th
 
 The controls lie at the bottom of the window as three playing cards:
 
-- **Picture:** what to show, the picture mode, your camera, layout and pictures, and the effects.
+- **Picture:** what to show, a second picture, the picture mode, your camera, layout and pictures, and the effects.
 - **Sound:** the game, your microphone, and everything else you hear. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel for its settings.
 - **Controls:** recording, the replay buffer, the library, the settings and full screen.
 
@@ -78,6 +78,7 @@ A very small window has no room for both, so there the controls lie on top of th
 | Mute the game | M | |
 | Effects on or off | E | |
 | Full screen on or off | F11 | |
+| Swap the two pictures | X | |
 | Open the library | L | |
 | Open the settings | O | |
 | Play or pause, while editing a clip | Space | |
@@ -85,7 +86,7 @@ A very small window has no room for both, so there the controls lie on top of th
 | Delete what is selected | Delete | |
 | Undo and redo | Ctrl+Z and Ctrl+Y | |
 
-You can change all of these. Click **Settings** on the Controls card, then **Keys**, click a key and press the new one. The first four can also have a key that works while you are in any other program. **Reset all keys** brings back the ones above.
+You can change all of these. Click **Settings** on the Controls card, then **Keys**, click a key and press the new one. The first four and the one that swaps the pictures can also have a key that works while you are in any other program. **Reset all keys** brings back the ones above.
 
 Two things always work: double-click the picture for full screen, and press Esc to go back.
 
@@ -97,6 +98,18 @@ Open the list next to **Show** on the Picture card and choose a capture card, a 
 - A minimised window cannot be shown. It may be behind other windows, though.
 - A screen or a program already plays its own sound on your PC, so Arisurecord does not play it a second time. It is in your clips all the same.
 - When you show the screen that Arisurecord is on, it shows itself again and again. Move it to another screen, or choose a single program.
+
+### Show the card and your screen together
+
+Open the list next to **Also show** on the Picture card and choose a whole screen or an open program. It appears in a box on top of your game, and friends in Discord and your clips see both.
+
+- Drag the box to where you want it, and drag its corners to change its size.
+- Click the arrows next to **Also show**, or press X, to swap the two pictures. The game goes into the box, and your screen becomes the large picture. This works during a recording too.
+- To go back to one picture, choose **Nothing**.
+
+You keep hearing the game, whichever of the two is larger. What your screen or the other program plays gets into your clips through **Desktop** on the Sound card. Friends who watch the Arisurecord window in Discord only hear the game.
+
+Put Arisurecord on another screen than the one it shows. Otherwise it shows itself again and again. With a single screen, choose a program instead.
 
 ### Change how the picture looks
 

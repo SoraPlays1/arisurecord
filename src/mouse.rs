@@ -1,4 +1,4 @@
-//! Moving the camera and the stickers with the mouse.
+//! Moving the camera, the stickers and the second picture with the mouse.
 
 use eframe::egui::{CursorIcon, PointerButton, Pos2, Rect, Response, Vec2, vec2};
 
@@ -7,26 +7,62 @@ use crate::stickers::{Art, Sticker};
 
 /// How far beside something the mouse can still get hold of it.
 const REACH: f32 = 6.0;
-/// The same for the corners that change a sticker's size.
+/// The same for the corners that change the size of something.
 const CORNER_REACH: f32 = 12.0;
+
+/// Something with corners that change its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Thing {
+    /// Counted from the lowest.
+    Sticker(usize),
+    /// The second picture.
+    Inset,
+}
+
+/// What there is to get hold of. `arts` has the loaded picture of each sticker.
+#[derive(Clone, Copy)]
+pub struct Pictures<'a> {
+    pub camera: Option<Shape>,
+    pub inset: Option<Shape>,
+    pub arts: &'a [Option<&'a Art>],
+}
+
+impl Pictures<'_> {
+    fn shape(&self, thing: Thing) -> Option<Shape> {
+        match thing {
+            Thing::Sticker(index) => Some((*self.arts.get(index)?)?.shape),
+            Thing::Inset => self.inset,
+        }
+    }
+
+    /// Where something is and the part of it that is not see-through. None before it has a place.
+    pub fn place(&self, thing: Thing, scene: &Scene, layout: &Layout) -> Option<(Rect, Rect)> {
+        let shape = self.shape(thing)?;
+        let placed = match thing {
+            Thing::Sticker(index) => layout.stickers.get(index)?.placed,
+            Thing::Inset => layout.inset.placed,
+        };
+        Some((placed?.rect(shape, scene), shape.visible))
+    }
+}
 
 /// Something the mouse holds, or could get hold of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hold {
     /// The camera, at this point of its picture.
     Camera(Pos2),
-    /// A sticker, at this point of its picture.
-    Sticker { index: usize, point: Pos2 },
-    /// A sticker's corner, from (0, 0) to (1, 1), and how far that corner is from the mouse.
-    Corner { index: usize, corner: Vec2, off: Vec2 },
+    /// A sticker or the second picture, at this point of it.
+    Thing { thing: Thing, point: Pos2 },
+    /// One of its corners, from (0, 0) to (1, 1), and how far that corner is from the mouse.
+    Corner { thing: Thing, corner: Vec2, off: Vec2 },
 }
 
 impl Hold {
-    /// The sticker that this belongs to.
-    pub fn sticker(self) -> Option<usize> {
+    /// What this belongs to, unless it is the camera.
+    pub fn thing(self) -> Option<Thing> {
         match self {
             Self::Camera(_) => None,
-            Self::Sticker { index, .. } | Self::Corner { index, .. } => Some(index),
+            Self::Thing { thing, .. } | Self::Corner { thing, .. } => Some(thing),
         }
     }
 
@@ -40,80 +76,86 @@ impl Hold {
     }
 }
 
-/// Lets the mouse pick up the camera or a sticker, and move or resize it. `held` is what it is
-/// holding. Returns what is held or could be picked up now.
-///
-/// `arts` has the loaded picture of each sticker.
+/// Lets the mouse pick something up, and move or resize it. `held` is what it is holding. Returns
+/// what is held or could be picked up now.
 pub fn drag(
     mouse: &Response,
     held: &mut Option<Hold>,
     scene: &Scene,
-    camera: Option<Shape>,
-    arts: &[Option<&Art>],
+    pictures: Pictures,
     layout: &mut Layout,
 ) -> Option<Hold> {
     let button = PointerButton::Primary;
     if mouse.drag_started_by(button) {
         // A drag only counts after a few pixels, so the mouse can already be beside it now.
         let from = mouse.ctx.input(|i| i.pointer.press_origin());
-        *held = from.and_then(|at| under(at, scene, camera, arts, layout));
+        *held = from.and_then(|at| under(at, scene, pictures, layout));
     } else if !mouse.dragged_by(button) && !mouse.drag_stopped_by(button) {
         *held = None;
     }
     if let Some((hold, at)) = held.zip(mouse.interact_pointer_pos()) {
         mouse.ctx.set_cursor_icon(hold.cursor(true));
         if let Hold::Camera(point) = hold {
-            let shape = camera?;
+            let shape = pictures.camera?;
             scene.drag(layout, shape.visible, point, at);
             return Some(hold);
         }
-        let index = hold.sticker()?;
-        let shape = (*arts.get(index)?)?.shape;
-        let placed = layout.stickers.get_mut(index)?.placed.as_mut()?;
+        let thing = hold.thing()?;
+        let shape = pictures.shape(thing)?;
+        let placed = match thing {
+            Thing::Sticker(index) => layout.stickers.get_mut(index)?.placed.as_mut()?,
+            Thing::Inset => layout.inset.placed.as_mut()?,
+        };
         match hold {
-            Hold::Sticker { point, .. } => placed.drag(shape, scene, point, at),
+            Hold::Thing { point, .. } => placed.drag(shape, scene, point, at),
             Hold::Corner { corner, off, .. } => placed.resize(shape, scene, corner, at + off),
             Hold::Camera(_) => {}
         }
         return Some(hold);
     }
     let at = mouse.hover_pos().filter(|_| !mouse.dragged())?;
-    let hold = under(at, scene, camera, arts, layout)?;
+    let hold = under(at, scene, pictures, layout)?;
     mouse.ctx.set_cursor_icon(hold.cursor(false));
     Some(hold)
 }
 
 /// The topmost thing at a point of the window.
-fn under(
-    at: Pos2,
-    scene: &Scene,
-    camera: Option<Shape>,
-    arts: &[Option<&Art>],
-    layout: &Layout,
-) -> Option<Hold> {
-    let stickers = layout.stickers.iter().zip(arts).enumerate().rev();
-    let sticker =
-        stickers.filter(|_| scene.canvas.contains(at)).find_map(|(index, (sticker, art))| {
-            let art = (*art)?;
-            let rect = sticker_rect(sticker, art, scene)?;
-            let seen = part(rect, art.shape.visible);
-            // The middle of a tiny picture is for moving it.
-            let reach = CORNER_REACH.min(seen.size().min_elem() / 3.0);
-            for corner in CORNERS {
-                let off = seen.min + seen.size() * corner - at;
-                if off.length() <= reach {
-                    return Some(Hold::Corner { index, corner, off });
-                }
+fn under(at: Pos2, scene: &Scene, pictures: Pictures, layout: &Layout) -> Option<Hold> {
+    let get = |thing| {
+        let (rect, visible) = pictures.place(thing, scene, layout)?;
+        let seen = part(rect, visible);
+        // The middle of a tiny picture is for moving it.
+        let reach = CORNER_REACH.min(seen.size().min_elem() / 3.0);
+        for corner in CORNERS {
+            let off = seen.min + seen.size() * corner - at;
+            if off.length() <= reach {
+                return Some(Hold::Corner { thing, corner, off });
             }
-            let point = ((at - rect.min) / rect.size()).to_pos2();
-            let filled = art.is_filled_near(point, Vec2::splat(REACH) / rect.size());
-            filled.then_some(Hold::Sticker { index, point })
-        });
-    sticker.or_else(|| {
-        let (spot, shape) = scene.camera.zip(camera)?;
+        }
+        let point = ((at - rect.min) / rect.size()).to_pos2();
+        let is_filled = match thing {
+            Thing::Sticker(index) => {
+                pictures.arts[index]?.is_filled_near(point, Vec2::splat(REACH) / rect.size())
+            }
+            Thing::Inset => rect.contains(at),
+        };
+        is_filled.then_some(Hold::Thing { thing, point })
+    };
+    let camera = || {
+        let (spot, shape) = scene.camera.zip(pictures.camera)?;
         let point = ((at - spot.rect.min) / spot.rect.size()).to_pos2();
         spot.seen(shape.visible).contains(at).then_some(Hold::Camera(point))
-    })
+    };
+    let stickers = || (0..pictures.arts.len()).rev().find_map(|index| get(Thing::Sticker(index)));
+    let inset = || get(Thing::Inset);
+    if !scene.canvas.contains(at) {
+        return camera();
+    }
+    // In the order in which they are drawn, from the top.
+    match scene.camera_behind {
+        true => stickers().or_else(inset).or_else(camera),
+        false => stickers().or_else(camera).or_else(inset),
+    }
 }
 
 pub const CORNERS: [Vec2; 4] = [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0)];
@@ -142,6 +184,10 @@ mod tests {
         arrange(WINDOW, vec2(1920.0, 1080.0), Some(WEBCAM), layout, None)
     }
 
+    fn pictures<'a>(arts: &'a [Option<&'a Art>]) -> Pictures<'a> {
+        Pictures { camera: Some(WEBCAM), inset: Some(WEBCAM), arts }
+    }
+
     /// Moves the mouse as a person would. Returns the cursor before and during that.
     fn drag_with(
         button: PointerButton,
@@ -158,7 +204,8 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 let mouse = ui.interact(WINDOW, Id::unique("test"), Sense::click_and_drag());
                 let scene = scene(layout);
-                drag(&mouse, &mut held, &scene, Some(WEBCAM), &arts, layout);
+                let pictures = Pictures { camera: Some(WEBCAM), inset: Some(WEBCAM), arts: &arts };
+                drag(&mouse, &mut held, &scene, pictures, layout);
             });
             output.textures_delta.clear();
             output.platform_output.cursor_icon
@@ -242,11 +289,43 @@ mod tests {
         let mut layout = moved.clone();
         let hidden = [None];
         let at = pos2(1300.0, 700.0);
-        let hold = under(at, &scene(&layout), Some(WEBCAM), &hidden, &layout);
+        let hold = under(at, &scene(&layout), pictures(&hidden), &layout);
         assert!(matches!(hold, Some(Hold::Camera(_))));
         layout.stickers[0].placed = None;
-        let hold = under(at, &scene(&layout), Some(WEBCAM), &[Some(&art)], &layout);
+        let hold = under(at, &scene(&layout), pictures(&[Some(&art)]), &layout);
         assert!(matches!(hold, Some(Hold::Camera(_))));
+    }
+
+    #[test]
+    fn the_second_picture_moves_like_the_others() {
+        let mut layout = Layout::default();
+        let rect =
+            |layout: &Layout| pictures(&[]).place(Thing::Inset, &scene(layout), layout).unwrap().0;
+        let at = Dragged { point: pos2(0.5, 0.5), at: pos2(0.5, 0.5) };
+        layout.inset.placed = Some(Placed { size: 0.5, at });
+        near(rect(&layout), [400.0, 225.0, 1200.0, 675.0]);
+        let cursors = drag_from(&mut layout, &[], pos2(600.0, 400.0), pos2(500.0, 350.0));
+        near(rect(&layout), [300.0, 175.0, 1100.0, 625.0]);
+        assert_eq!(cursors, [CursorIcon::Grab, CursorIcon::Grabbing]);
+        let cursors = drag_from(&mut layout, &[], pos2(1100.0, 625.0), pos2(700.0, 400.0));
+        near(rect(&layout), [300.0, 175.0, 700.0, 400.0]);
+        assert_eq!(cursors, [CursorIcon::ResizeNwSe; 2]);
+
+        // The camera and the pictures lie on top of it.
+        drag_from(&mut layout, &[], pos2(500.0, 300.0), pos2(1390.0, 790.0));
+        near(rect(&layout), [1200.0, 675.0, 1600.0, 900.0]);
+        let hold = |layout: &Layout, arts: &[Option<&Art>], at| {
+            under(at, &scene(layout), pictures(arts), layout)
+        };
+        let middle = pos2(1400.0, 780.0);
+        assert!(matches!(hold(&layout, &[], middle), Some(Hold::Camera(_))));
+        layout.stickers = vec![sticker(1.0)];
+        let art = square();
+        let top = hold(&layout, &[Some(&art)], pos2(1220.0, 780.0)).unwrap();
+        assert_eq!(top.thing(), Some(Thing::Sticker(0)));
+        // Without a picture there is nothing to get hold of.
+        let gone = Pictures { inset: None, camera: None, arts: &[] };
+        assert_eq!(under(middle, &scene(&layout), gone, &layout), None);
     }
 
     #[test]
@@ -296,16 +375,16 @@ mod tests {
         let stickers = vec![sticker(0.5), sticker(1.0)];
         let mut layout = Layout { stickers, ..Layout::default() };
         let hold = |at, layout: &Layout| {
-            under(at, &scene(layout), Some(WEBCAM), &[Some(&art), Some(&frame)], layout)
+            under(at, &scene(layout), pictures(&[Some(&art), Some(&frame)]), layout)
         };
-        assert_eq!(hold(pos2(800.0, 20.0), &layout).unwrap().sticker(), Some(1));
-        assert_eq!(hold(pos2(800.0, 450.0), &layout).unwrap().sticker(), Some(0));
+        assert_eq!(hold(pos2(800.0, 20.0), &layout).unwrap().thing(), Some(Thing::Sticker(1)));
+        assert_eq!(hold(pos2(800.0, 450.0), &layout).unwrap().thing(), Some(Thing::Sticker(0)));
         assert!(matches!(hold(pos2(1300.0, 750.0), &layout), Some(Hold::Camera(_))));
         assert_eq!(hold(pos2(200.0, 450.0), &layout), None);
         // Where two pictures overlap, the mouse gets the one on top.
         layout.stickers = vec![sticker(1.0), sticker(0.5)];
         let arts = [Some(&frame), Some(&art)];
-        let top = under(pos2(800.0, 450.0), &scene(&layout), None, &arts, &layout).unwrap();
-        assert_eq!(top.sticker(), Some(1));
+        let top = under(pos2(800.0, 450.0), &scene(&layout), pictures(&arts), &layout).unwrap();
+        assert_eq!(top.thing(), Some(Thing::Sticker(1)));
     }
 }

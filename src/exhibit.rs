@@ -35,6 +35,19 @@ impl Exhibit {
         }
     }
 
+    /// Whether this is the same as `other`. A window has another title all the time, so `captured`,
+    /// which is what was found for this, decides.
+    pub fn is(&self, other: &Self, captured: Option<&Subject>) -> bool {
+        match (self, other, captured) {
+            (
+                Self::Window { .. },
+                Self::Window { window: other, .. },
+                Some(Subject::Window(window)),
+            ) => window.handle == other.handle,
+            _ => self == other,
+        }
+    }
+
     /// What has to be captured now, if it is there.
     pub fn find(&self) -> Option<Subject> {
         match self {
@@ -66,6 +79,19 @@ fn best_match(wanted: &Window, open: Vec<Window>) -> Option<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_stays_the_same_with_another_title() {
+        let window = |handle, title: &str| Window { handle, title: title.into() };
+        let shown = |window| Exhibit::Window { file: "browser.exe".into(), window };
+        let saved = shown(window(0, "News"));
+        let found = Subject::Window(window(5, "News"));
+        assert!(saved.is(&shown(window(5, "Weather")), Some(&found)));
+        assert!(!saved.is(&shown(window(6, "News")), Some(&found)));
+        assert!(!saved.is(&Exhibit::Card, Some(&found)));
+        assert!(Exhibit::Card.is(&Exhibit::Card, None));
+        assert!(!Exhibit::Screen("1".into()).is(&Exhibit::Screen("2".into()), None));
+    }
 
     #[test]
     fn windows_are_found_again() {

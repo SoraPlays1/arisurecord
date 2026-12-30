@@ -66,6 +66,18 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
+const SHRINK: &str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var smooth_sampler: sampler;
+
+@fragment
+fn shrink(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    // The spot where four pixels meet has the average of them.
+    let size = vec2<f32>(textureDimensions(picture));
+    return textureSampleLevel(picture, smooth_sampler, position.xy * 2.0 / size, 0.0);
+}
+";
+
 /// Converts pictures on the graphics card and holds the latest one.
 pub struct Screen {
     pipeline: wgpu::RenderPipeline,
@@ -75,6 +87,8 @@ pub struct Screen {
     planes: Option<Planes>,
     /// Whether the latest picture has effects on it.
     with_effects: bool,
+    /// The effects that were asked for last.
+    asked: Effects,
 }
 
 struct Planes {
@@ -111,7 +125,8 @@ impl Screen {
             mapped_at_creation: false,
         });
         let effects = Programs::new(device);
-        Self { pipeline, sampler, info, effects, planes: None, with_effects: false }
+        let asked = Effects::default();
+        Self { pipeline, sampler, info, effects, planes: None, with_effects: false, asked }
     }
 
     /// The picture to draw and its size, once there has been one.
@@ -167,8 +182,26 @@ impl Screen {
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         draw(&mut encoder, &self.pipeline, &planes.bindings, &planes.plain_view);
+        self.put_effects(gpu, encoder, effects);
+    }
+
+    /// Changes the effects on the picture that is there. A screen may not send another for minutes.
+    pub fn refresh(&mut self, gpu: &RenderState, effects: &Effects) {
+        if self.asked != *effects {
+            let encoder = gpu.device.create_command_encoder(&Default::default());
+            self.put_effects(gpu, encoder, effects);
+        }
+    }
+
+    fn put_effects(
+        &mut self,
+        gpu: &RenderState,
+        mut encoder: wgpu::CommandEncoder,
+        effects: &Effects,
+    ) {
+        self.asked = *effects;
         self.with_effects = effects.show();
-        if self.with_effects {
+        if let Some(planes) = self.planes.as_ref().filter(|_| self.with_effects) {
             self.effects.run(&gpu.queue, &mut encoder, &planes.stage, effects.amounts);
         }
         gpu.queue.submit([encoder.finish()]);
@@ -237,6 +270,126 @@ impl Screen {
             stage,
             stage_id,
         });
+    }
+}
+
+/// Copies of a picture for showing it in a small box, each half as large as the one before. The small
+/// text on a screen would flicker if the large picture was shrunk while drawing.
+pub struct Small {
+    program: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    copies: Option<Copies>,
+}
+
+struct Copies {
+    of: wgpu::Texture,
+    /// What each copy is made of, and where it goes.
+    steps: Vec<(wgpu::BindGroup, wgpu::TextureView)>,
+    id: egui::TextureId,
+}
+
+impl Small {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shrink"),
+            source: wgpu::ShaderSource::Wgsl([VERTEX, SHRINK].concat().into()),
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let program = pipeline(device, &shader, "shrink", Self::FORMAT);
+        Self { program, sampler, copies: None }
+    }
+
+    /// All copies in one, from which the graphics card takes the right size.
+    pub fn image(&self) -> Option<egui::TextureId> {
+        Some(self.copies.as_ref()?.id)
+    }
+
+    /// Makes the copies of a new picture.
+    pub fn show(&mut self, gpu: &RenderState, picture: &wgpu::Texture) {
+        if self.copies.as_ref().is_none_or(|copies| copies.of != *picture) {
+            self.replace_copies(gpu, picture);
+        }
+        let Some(copies) = &self.copies else { return };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for (from, to) in &copies.steps {
+            draw(&mut encoder, &self.program, from, to);
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn replace_copies(&mut self, gpu: &RenderState, picture: &wgpu::Texture) {
+        let (width, height) = (picture.width(), picture.height());
+        let count = width.min(height).max(1).ilog2().saturating_sub(5).max(1);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("small pictures"),
+            size: wgpu::Extent3d {
+                width: (width / 2).max(1),
+                height: (height / 2).max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut from = picture.create_view(&Default::default());
+        let mut steps = Vec::new();
+        for level in 0..count {
+            let to = texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shrink"),
+                layout: &self.program.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&from),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            steps.push((bindings, to.clone()));
+            from = to;
+        }
+
+        let mut renderer = gpu.renderer.write();
+        if let Some(old) = self.copies.take() {
+            renderer.free_texture(&old.id);
+        }
+        let id = renderer.register_native_texture_with_sampler_options(
+            &gpu.device,
+            &texture.create_view(&Default::default()),
+            wgpu::SamplerDescriptor {
+                label: Some("small pictures"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            },
+        );
+        self.copies = Some(Copies { of: picture.clone(), steps, id });
+    }
+
+    pub fn free(self, gpu: &RenderState) {
+        if let Some(copies) = self.copies {
+            gpu.renderer.write().free_texture(&copies.id);
+        }
     }
 }
 
@@ -426,11 +579,15 @@ pub mod tests {
     ) -> [u8; 3] {
         let mut screen = Screen::new(&gpu.device);
         screen.show(gpu, picture, effects);
-        let output = screen.output().unwrap();
-        let row = (picture.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        read(gpu, screen.output().unwrap(), x, y)
+    }
+
+    /// Reads back a pixel.
+    fn read(gpu: &RenderState, output: &wgpu::Texture, x: u32, y: u32) -> [u8; 3] {
+        let row = (output.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(row * picture.height),
+            size: u64::from(row * output.height()),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -542,6 +699,51 @@ pub mod tests {
         let vignette = Amounts { vignette: 1.0, ..none };
         close(at(&light, vignette, 32, 32), [190, 190, 190]);
         assert!(at(&light, vignette, 0, 0)[0] < 60);
+    }
+
+    #[test]
+    fn a_picture_that_stands_still_gets_other_effects() {
+        let gpu = gpu();
+        let bright = on(Amounts { brightness: 0.5, ..Amounts::default() });
+        let mut screen = Screen::new(&gpu.device);
+        screen.refresh(&gpu, &bright);
+        assert!(screen.output().is_none(), "there is no picture yet");
+        screen.show(&gpu, &grey(64, 64), &Effects::default());
+        close(read(&gpu, screen.output().unwrap(), 9, 9), [64, 64, 64]);
+        screen.refresh(&gpu, &bright);
+        assert!(read(&gpu, screen.output().unwrap(), 9, 9)[0] > 80);
+        screen.refresh(&gpu, &Effects::default());
+        close(read(&gpu, screen.output().unwrap(), 9, 9), [64, 64, 64]);
+    }
+
+    #[test]
+    fn small_copies_are_averages() {
+        let gpu = gpu();
+        // Every other row is white. When shrunk badly, all of it would be white or black.
+        let rows = (0..128).flat_map(|y| [if y % 2 == 0 { 255 } else { 0 }, 128].repeat(128));
+        let color = Color { bt709: true, full_range: true };
+        let lines = Picture {
+            width: 128,
+            height: 128,
+            layout: Layout::Yuy2,
+            color,
+            data: rows.collect(),
+            arrived: Instant::now(),
+        };
+        let (mut screen, mut small) = (Screen::new(&gpu.device), Small::new(&gpu.device));
+        screen.show(&gpu, &lines, &Effects::default());
+        small.show(&gpu, screen.output().unwrap());
+        let first = small.image();
+        let copies = small.copies.as_ref().unwrap().steps[0].1.texture();
+        assert_eq!((copies.width(), copies.mip_level_count()), (64, 2));
+        close(read(&gpu, copies, 20, 20), [128, 128, 128]);
+        // Another picture of the same size uses the same memory, and another size does not.
+        screen.show(&gpu, &lines, &Effects::default());
+        small.show(&gpu, screen.output().unwrap());
+        assert_eq!(small.image(), first);
+        screen.show(&gpu, &grey(64, 64), &Effects::default());
+        small.show(&gpu, screen.output().unwrap());
+        assert_ne!(small.image(), first);
     }
 
     #[test]
