@@ -63,6 +63,9 @@ const CAMERA_WAITS: Duration = Duration::from_millis(20);
 
 /// How long the window says that a clip was saved, or why not.
 const CLIP_NEWS_STAYS: Duration = Duration::from_secs(8);
+/// How long full screen says that a clip is being made of the same screen. After that, nothing but
+/// the game is in the clip.
+const HEART_STAYS: Duration = Duration::from_secs(3);
 /// How often the Clips menu looks for windows that were opened or closed.
 const LIST_WINDOWS_EVERY: Duration = Duration::from_secs(1);
 
@@ -156,6 +159,8 @@ pub struct App {
     at_once: Arc<AtomicBool>,
     /// The second picture.
     inset: Option<Inset>,
+    /// What was shown before the card was turned on.
+    before_card: Option<Exhibit>,
     audio: Audio,
     voices: Voices,
     /// How loud the game is.
@@ -242,6 +247,7 @@ impl App {
             ),
             at_once,
             inset: None,
+            before_card: None,
             audio: Audio::start(None, settings.volume, settings.muted, wake())?,
             voices: Voices::start(settings.voices.clone(), wake())?,
             level: Level::default(),
@@ -315,6 +321,7 @@ impl App {
             Action::FullScreen => {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fullscreen(ctx)));
             }
+            Action::Card => self.toggle_card(),
             Action::Swap => self.swap_pictures(),
             Action::Library => self.library_page.toggle(),
             Action::Settings => self.settings_page.toggle(),
@@ -523,7 +530,12 @@ impl App {
                 // Otherwise the narrowest of these cards has no room for all of the words.
                 ui.spacing_mut().button_padding.x = 2.0;
                 for (action, text, is_on, help) in buttons {
-                    let button = if *is_on { red(text) } else { egui::Button::new(*text) };
+                    let button = match action {
+                        // It is on most of the time, which is nothing to warn about.
+                        Action::Card => egui::Button::new(*text).selected(*is_on),
+                        _ if *is_on => red(text),
+                        _ => egui::Button::new(*text),
+                    };
                     let button = ui.add_sized(size, button.truncate());
                     if button.on_hover_text(keys.with_hint(help, *action)).clicked() {
                         asked = Some(*action);
@@ -536,12 +548,19 @@ impl App {
         let recording = self.recorder.recording().is_some();
         let text = if recording { "Stop Recording" } else { "Start Recording" };
         row(ui, &[(Action::Record, text, recording, "Record until you stop it")]);
+        self.subject_controls(ui);
+        let clips = &self.settings.clips;
         let help = format!("Keeps the last {length} ready, so you can save them");
         let save = format!("Saves the last {length}");
         let state = if clips.keep { "Replay: on" } else { "Replay: off" };
         let buffer = (Action::ReplayBuffer, state, clips.keep, help.as_str());
         row(ui, &[buffer, (Action::SaveReplay, "Save replay", false, &save)]);
-        self.clip_menu(ui);
+        let shows_card = self.shows_card();
+        let (state, help) = match shows_card {
+            true => ("Capture card: on", "Stops showing the card and playing its sound"),
+            false => ("Capture card: off", "Shows the card here and plays its sound"),
+        };
+        row(ui, &[(Action::Card, state, shows_card, help)]);
         let settings = (Action::Settings, "Settings", false, "Video type, folders and keys");
         let library = (Action::Library, "Library", false, "Watch and edit your clips");
         let full = (Action::FullScreen, "Full screen", false, "The same as a double-click");
@@ -717,6 +736,9 @@ impl App {
 
     /// Shows something else as the first picture. If that is the second one, they change places.
     fn show(&mut self, chosen: Exhibit) {
+        if chosen == Exhibit::Card && self.settings.exhibit != Exhibit::Card {
+            self.before_card = Some(self.settings.exhibit.clone());
+        }
         let captured = self.inset.as_ref().and_then(|inset| inset.status().captured);
         let inset = self.settings.layout.inset.exhibit.as_ref();
         if inset.is_some_and(|inset| inset.is(&chosen, captured.as_ref())) {
@@ -725,6 +747,41 @@ impl App {
             self.settings.exhibit = chosen.clone();
             self.video.show(chosen);
         }
+    }
+
+    /// Starts showing the card, or goes back to what was shown before it.
+    fn toggle_card(&mut self) {
+        if !self.shows_card() {
+            self.show(Exhibit::Card);
+            return;
+        }
+        if self.settings.exhibit == Exhibit::Card {
+            let beside = self.settings.layout.inset.exhibit.clone();
+            let main = || Some(Exhibit::Screen(capture::screens().into_iter().next()?.device));
+            let Some(other) = self.before_card.take().or(beside).or_else(main) else { return };
+            self.show(other);
+        }
+        self.settings.layout.inset.exhibit.take_if(|inset| *inset == Exhibit::Card);
+    }
+
+    /// Lets clips show the screen that the window is on, with the card in the window. That is what
+    /// people want who let the window show its own screen.
+    fn record_own_screen(&mut self) {
+        let Some(device) = capture::screen_of(self.handle) else { return };
+        let own = Exhibit::Screen(device.clone());
+        if self.settings.exhibit == own {
+            self.show(Exhibit::Card);
+        }
+        self.settings.layout.inset.exhibit.take_if(|inset| *inset == own);
+        let text = format!("Clips now show everything on your {}, with your game.", own.name());
+        self.settings.clips.subject = Subject::Screen(device);
+        self.tell(ClipNews::Problem(text));
+    }
+
+    /// Whether the window is on the screen that clips show.
+    fn is_in_clips(&self) -> bool {
+        matches!(&self.settings.clips.subject, Subject::Screen(device)
+            if capture::screen_of(self.handle).as_ref() == Some(device))
     }
 
     fn swap_pictures(&mut self) {
@@ -856,18 +913,47 @@ impl App {
         }
     }
 
-    fn clip_menu(&mut self, ui: &mut egui::Ui) {
-        let subject = match &self.settings.clips.subject {
-            Subject::Viewer => "this window".into(),
-            Subject::Screen(_) => "a screen".into(),
-            subject @ Subject::Window(_) => clips::label(subject),
-        };
-        let button = egui::Button::new(format!("Record: {subject}")).truncate();
-        let button = ui
-            .add_sized(vec2(ui.available_width(), 24.0), button)
-            .on_hover_text("Choose the game, a screen or another program");
+    /// What clips show: a button each for what most people want, and a menu with everything.
+    fn subject_controls(&mut self, ui: &mut egui::Ui) {
         let recording = self.recorder.recording().is_some();
-        egui::Popup::from_toggle_button_response(&button)
+        let screens = capture::screens();
+        let subject = self.settings.clips.subject.clone();
+        let mut offered =
+            vec![(Subject::Viewer, "Picture", "Clips show only what Arisurecord shows")];
+        if let Some(main) = screens.first() {
+            let help =
+                "Clips show everything on this screen, with the game when Arisurecord is on it";
+            offered.push((Subject::Screen(main.device.clone()), &main.name, help));
+        }
+        let room = ui.available_width() - ui.spacing().item_spacing.x * offered.len() as f32;
+        // The names of screens are longer than the first word.
+        let first = vec2(room * 0.26, 24.0);
+        let size = vec2((room - first.x) / offered.len() as f32, 24.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding.x = 2.0;
+            let is_other = offered.iter().all(|(offered, ..)| *offered != subject);
+            for (offered, name, help) in offered {
+                let size = if offered == Subject::Viewer { first } else { size };
+                let button = egui::Button::new(name).selected(offered == subject).truncate();
+                // Changing it halfway would put two different things into one clip.
+                let button = ui.add_enabled_ui(!recording, |ui| ui.add_sized(size, button)).inner;
+                if button.on_hover_text(help).clicked() {
+                    self.settings.clips.subject = offered;
+                }
+            }
+            let name = match &subject {
+                _ if !is_other => "Other…".into(),
+                Subject::Screen(device) => Exhibit::Screen(device.clone()).name(),
+                subject => clips::label(subject),
+            };
+            let button = egui::Button::new(name).selected(is_other).truncate();
+            let help = "Clips show another screen or a single program";
+            self.clip_menu(&ui.add_sized(size, button).on_hover_text(help), recording);
+        });
+    }
+
+    fn clip_menu(&mut self, button: &egui::Response, recording: bool) {
+        egui::Popup::from_toggle_button_response(button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 let choices = open_now(&mut self.clip_choices);
@@ -913,6 +999,17 @@ impl App {
         } else {
             self.clip_news = None;
             self.recorder.start(&self.settings.clips);
+            if let Subject::Screen(recorded) = &self.settings.clips.subject
+                && self.shows_card()
+                && !self.is_in_clips()
+            {
+                let recorded = Exhibit::Screen(recorded.clone()).name();
+                let text = format!(
+                    "The game is not in this clip, because Arisurecord is on another screen. Drag \
+                     its window to your {recorded}."
+                );
+                self.tell(ClipNews::Problem(text));
+            }
         }
     }
 
@@ -1044,6 +1141,10 @@ impl App {
     /// Shows in the corner how long the recording is.
     fn show_recording(&self, ctx: &egui::Context) {
         let Some(length) = self.recorder.recording() else { return };
+        let only_picture = is_fullscreen(ctx) && !self.library_page.is_open();
+        if only_picture && length > HEART_STAYS && self.is_in_clips() {
+            return;
+        }
         // In the library the corner at the top has buttons.
         let (corner, away) = if self.library_page.is_open() {
             (Align2::RIGHT_BOTTOM, vec2(-12.0, -12.0))
@@ -1336,10 +1437,15 @@ impl eframe::App for App {
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
         } else if active && self.shows_itself() {
             // Unlike the others this is no problem for some people, so it goes away by itself.
-            let text = "Arisurecord is on the screen it shows, so it shows itself again and \
-                        again. Move it to another screen, or show a single program.";
-            notices_end =
-                notice(&ctx, Id::unique("sound"), notices_end, text, |_| ()).bottom() + 8.0;
+            let text = "Arisurecord shows the screen it is on, so it shows itself again and again. \
+                        To get this screen into your clips, just record it.";
+            let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
+                if self.recorder.recording().is_none() && ui.button("Record this screen").clicked()
+                {
+                    self.record_own_screen();
+                }
+            });
+            notices_end = area.bottom() + 8.0;
         } else if let Some(text) = sound_notice(&sound).filter(|_| shows_card) {
             let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
                 if sound.input_muted && ui.button("Unmute").clicked() {
@@ -1546,10 +1652,21 @@ fn notice(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(10.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(text).size(14.0));
-                    buttons(ui);
-                });
+                let font = FontId::proportional(14.0);
+                let line = ui.painter().layout_no_wrap(text.into(), font, Color32::WHITE);
+                let text = egui::Label::new(egui::RichText::new(text).size(14.0));
+                // The corners belong to the time of a recording.
+                let (room, buttons_at_most) = (ctx.viewport_rect().width() - 200.0, 220.0);
+                if line.size().x + buttons_at_most < room {
+                    ui.horizontal(|ui| {
+                        ui.add(text);
+                        buttons(ui);
+                    });
+                } else {
+                    ui.set_width(room.min(line.size().x));
+                    ui.add(text.wrap());
+                    ui.horizontal(buttons);
+                }
             });
         })
         .response

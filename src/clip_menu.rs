@@ -74,7 +74,10 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
             "What Arisurecord shows and its sound, with your camera, layout and pictures, but \
              without the menus."
         }
-        Subject::Screen(_) => "Everything you see on that screen and hear from this PC.",
+        Subject::Screen(_) => {
+            "Everything you see on that screen and hear from this PC. The game is in it when \
+             Arisurecord is on that screen."
+        }
         Subject::Window(_) => "Only that window, with only the sound of its program.",
     };
     let voices = match choices.voices.as_slice() {

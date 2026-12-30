@@ -60,7 +60,7 @@ The controls lie at the bottom of the window as three playing cards:
 
 - **Picture:** what to show, a second picture, the picture mode, your camera, layout and pictures, and the effects.
 - **Sound:** the game, your microphone, and everything else you hear. The hearts show how loud each one is. Click the speaker or the microphone to switch it off, move the slider to change its volume, and click the wheel for its settings.
-- **Controls:** recording, the replay buffer, the library, the settings and full screen.
+- **Controls:** recording and what to record, the replay buffer, a button that starts and stops the capture card, the library, the settings and full screen.
 
 In a narrow window you see one card at a time. Click a title to switch.
 
@@ -78,6 +78,7 @@ A very small window has no room for both, so there the controls lie on top of th
 | Mute the game | M | |
 | Effects on or off | E | |
 | Full screen on or off | F11 | |
+| Capture card on or off | G | |
 | Swap the two pictures | X | |
 | Open the library | L | |
 | Open the settings | O | |
@@ -86,7 +87,7 @@ A very small window has no room for both, so there the controls lie on top of th
 | Delete what is selected | Delete | |
 | Undo and redo | Ctrl+Z and Ctrl+Y | |
 
-You can change all of these. Click **Settings** on the Controls card, then **Keys**, click a key and press the new one. The first four and the one that swaps the pictures can also have a key that works while you are in any other program. **Reset all keys** brings back the ones above.
+You can change all of these. Click **Settings** on the Controls card, then **Keys**, click a key and press the new one. The first four, the capture card and the one that swaps the pictures can also have a key that works while you are in any other program. **Reset all keys** brings back the ones above.
 
 Two things always work: double-click the picture for full screen, and press Esc to go back.
 
@@ -109,7 +110,7 @@ Open the list next to **Also show** on the Picture card and choose a whole scree
 
 You keep hearing the game, whichever of the two is larger. What your screen or the other program plays gets into your clips through **Desktop** on the Sound card. Friends who watch the Arisurecord window in Discord only hear the game.
 
-Put Arisurecord on another screen than the one it shows. Otherwise it shows itself again and again. With a single screen, choose a program instead.
+Put Arisurecord on another screen than the one it shows. Otherwise it shows itself again and again. With a single screen, choose a program instead, or [record the whole screen](#record-your-whole-screen-with-the-game-on-it).
 
 ### Change how the picture looks
 
@@ -150,11 +151,22 @@ A PNG keeps its see-through parts, and the mouse reaches through them to what is
 
 ### Make clips
 
-Click **Record: this window** on the Controls card and choose what to record:
+Choose what to record with the buttons below **Start Recording** on the Controls card:
 
-- **Arisurecord:** what it shows, with your camera, layout and pictures, but without the menus. It has the sound of what it shows, even while you have the game muted.
-- **A screen:** everything you see on it, with everything your PC plays.
-- **A window**, such as your browser: only that window, with the sound of its program.
+- **Picture:** what Arisurecord shows, with your camera, layout and pictures, but without the menus. It has the sound of what it shows, even while you have the game muted.
+- **Main screen:** everything you see on your main screen, with everything your PC plays.
+- **Other…:** another screen, or a single window such as your browser, with the sound of its program.
+
+#### Record your whole screen with the game on it
+
+1. Put the Arisurecord window on your main screen.
+2. Click **Main screen** on the Controls card.
+3. Click **Capture card: off** to start the capture card, unless it is on already. The key for it is G.
+4. Click **Start Recording**.
+
+The clip shows your screen the way you see it. In full screen it shows only the game. When you press the Windows key or open another program, that is in the clip too, with the game behind or next to it.
+
+A clip of a screen also shows your private messages and everything else that appears there. Use **Picture** when you only want the game.
 
 #### Choose what is heard in clips
 
@@ -230,6 +242,7 @@ Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for
 | My voice is not in my clips | Speak and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
 | "Windows is blocking your microphone" | In Windows, open **Settings > Privacy & security > Microphone** and allow desktop apps to use it. |
 | My headset sounds worse while I record | Many Bluetooth headsets do that while their microphone is in use. Choose another microphone, or leave yours out. |
+| The game is not in a clip of my screen | Arisurecord has to be on the screen that you record, and it must not be minimised. If you muted the game, its sound is missing too. |
 | The game echoes in my clips | Your microphone hears your speakers. Wear headphones. |
 | A program is black in Arisurecord or in a clip | Some programs, such as film services, do not allow it. |
 | A clip of a window has no sound, or **Desktop** stays silent | Older versions of Windows 10 cannot tell programs apart. Install the Windows updates, or record the whole screen instead. |
