@@ -43,7 +43,7 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
     };
     line(ui, *subject == Subject::Viewer, "Arisurecord", Subject::Viewer);
     for screen in &choices.screens {
-        let this = Subject::Screen(screen.device.clone());
+        let this = Subject::of_screen(&screen.device);
         line(ui, *subject == this, &screen.name, this);
     }
     ui.add_space(4.0);
@@ -74,7 +74,7 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
             "What Arisurecord shows and its sound, with your camera, layout and pictures, but \
              without the menus."
         }
-        Subject::Screen(_) => {
+        Subject::MainScreen | Subject::Screen(_) => {
             "Everything you see on that screen and hear from this PC. The game is in it when \
              Arisurecord is on that screen."
         }
@@ -156,7 +156,7 @@ mod tests {
             assert!(found.contains(&Subject::Window(window.clone())));
         }
         for screen in &choices.screens {
-            assert!(found.contains(&Subject::Screen(screen.device.clone())));
+            assert!(found.contains(&Subject::of_screen(&screen.device)));
         }
 
         // What is being recorded stays as it is until the recording ends.

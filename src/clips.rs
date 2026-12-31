@@ -111,6 +111,8 @@ impl Style {
 #[serde(default)]
 pub struct Clips {
     pub subject: Subject,
+    /// Whether the person knows that clips show the whole screen. Up to 0.13 they did not.
+    pub told: bool,
     /// Whether the replay buffer is on, so that the last moments can be saved after something has
     /// happened.
     pub keep: bool,
@@ -128,7 +130,8 @@ pub struct Clips {
 impl Default for Clips {
     fn default() -> Self {
         Self {
-            subject: Subject::Viewer,
+            subject: Subject::MainScreen,
+            told: false,
             keep: false,
             seconds: 30,
             folder: None,
@@ -150,6 +153,12 @@ impl Clips {
         if matches!(self.subject, Subject::Window(_)) {
             self.subject = Subject::Viewer;
         }
+        match &self.subject {
+            // That was the usual choice, which hardly anybody made on purpose.
+            Subject::Viewer if !self.told => self.subject = Subject::MainScreen,
+            Subject::Screen(device) => self.subject = Subject::of_screen(device),
+            _ => {}
+        }
         if !Self::LENGTHS.contains(&self.seconds) {
             self.seconds = Self::default().seconds;
         }
@@ -157,6 +166,12 @@ impl Clips {
             self.fps = Self::default().fps;
         }
         self
+    }
+
+    /// The same, but with the screen that is the main one now. Otherwise the replay buffer would stay
+    /// with the old one.
+    pub fn now(&self) -> Self {
+        Self { subject: self.subject.now(), ..self.clone() }
     }
 
     /// Where clips are saved.
@@ -214,7 +229,7 @@ pub fn own_folder() -> PathBuf {
 pub fn label(subject: &Subject) -> String {
     let name = match subject {
         Subject::Viewer => return NAME.into(),
-        Subject::Screen(_) => return "Screen".into(),
+        Subject::MainScreen | Subject::Screen(_) => return "Screen".into(),
         // Most programs end their title with their own name, after what they show.
         Subject::Window(window) => {
             [" - ", " — ", " | "].iter().fold(window.title.as_str(), |title, between| {
@@ -291,10 +306,25 @@ mod tests {
     #[test]
     fn a_window_is_not_remembered() {
         let window = Window { handle: 1, title: "Bank - Brave".into() };
-        let clips = Clips { subject: Subject::Window(window), seconds: 7, ..Clips::default() };
-        assert_eq!(clips.loaded(), Clips::default());
+        let usual = Clips { told: true, ..Clips::default() };
+        let clips = Clips { subject: Subject::Window(window), seconds: 7, ..usual.clone() };
+        // Somebody who wanted one window does not get the whole screen instead.
+        assert_eq!(clips.loaded(), Clips { subject: Subject::Viewer, ..usual });
         let screen = Clips { subject: Subject::Screen("x".into()), keep: true, ..Clips::default() };
         assert_eq!(screen.clone().loaded(), screen);
+    }
+
+    #[test]
+    fn clips_show_the_whole_screen_unless_somebody_wants_otherwise() {
+        assert_eq!(Clips::default().subject, Subject::MainScreen);
+        let old = Clips { subject: Subject::Viewer, ..Clips::default() };
+        assert_eq!(old.clone().loaded(), Clips::default());
+        let chosen = Clips { told: true, ..old };
+        assert_eq!(chosen.clone().loaded(), chosen);
+        // The main screen by its name is still the main screen when Windows gives it another one.
+        let Subject::Screen(main) = Subject::MainScreen.now() else { panic!("no screen") };
+        let by_name = Clips { subject: Subject::Screen(main), ..chosen };
+        assert_eq!(by_name.loaded().subject, Subject::MainScreen);
     }
 
     #[test]

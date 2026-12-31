@@ -82,7 +82,7 @@ impl Shown {
                 Some(captured) => Self::of(captured, None),
                 None => Self::Program(std::process::id(), None),
             },
-            Subject::Screen(_) => Self::Screen,
+            Subject::MainScreen | Subject::Screen(_) => Self::Screen,
             Subject::Window(window) => {
                 let process = window.process();
                 Self::Program(process, programs::file_of(process))

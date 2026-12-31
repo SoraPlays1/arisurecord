@@ -49,12 +49,39 @@ const KEPT: usize = 6;
 /// What a clip shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Subject {
+    /// Everything on the main screen, whichever that is in Windows.
+    MainScreen,
     /// The game with everything around it, but without this app's menus.
     #[default]
     Viewer,
     /// A whole screen, by the name Windows gives it.
     Screen(String),
     Window(Window),
+}
+
+impl Subject {
+    pub fn of_screen(device: &str) -> Self {
+        let is_main = screens().first().is_some_and(|main| main.device == device);
+        if is_main { Self::MainScreen } else { Self::Screen(device.into()) }
+    }
+
+    /// The same, but with the screen that is the main one now.
+    pub fn now(&self) -> Self {
+        match self {
+            Self::MainScreen => {
+                let main = screens().into_iter().next();
+                main.map_or(Self::MainScreen, |main| Self::Screen(main.device))
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// The size of the video, if this is a screen.
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        let Self::Screen(device) = self.now() else { return None };
+        let area = screens().into_iter().find(|screen| screen.device == device)?.area;
+        Some(video_size((area.width as u32, area.height as u32)))
+    }
 }
 
 /// A window of another program.
@@ -398,7 +425,7 @@ pub fn run(
 
 fn exists(subject: &Subject) -> bool {
     match subject {
-        Subject::Viewer => true,
+        Subject::Viewer | Subject::MainScreen => true,
         Subject::Screen(device) => screens().iter().any(|screen| screen.device == *device),
         Subject::Window(window) => unsafe { IsWindow(Some(window.hwnd())).as_bool() },
     }
@@ -410,9 +437,12 @@ fn item(subject: &Subject) -> Option<GraphicsCaptureItem> {
         let make = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
         match subject {
             Subject::Viewer => None,
-            Subject::Screen(device) => {
-                let screens = screens();
-                let screen = screens.iter().find(|screen| screen.device == *device)?;
+            Subject::MainScreen | Subject::Screen(_) => {
+                let mut screens = screens().into_iter();
+                let screen = match subject {
+                    Subject::Screen(device) => screens.find(|screen| screen.device == *device)?,
+                    _ => screens.next()?,
+                };
                 make.CreateForMonitor(HMONITOR(screen.handle as *mut _)).ok()
             }
             Subject::Window(window) => make.CreateForWindow(window.hwnd()).ok(),

@@ -13,7 +13,7 @@ The live picture and sound arriving from one Capture Card, treated as a single t
 _Avoid_: Stream, source, input
 
 **Exhibit**:
-What the Viewer shows: the Feed, a whole screen, or one window of another program. A screen or a window plays its own sound, so the Viewer only plays the sound of a Feed.
+What the Viewer shows: the Feed, a whole screen, one window of another program, or nothing while the card is off. A screen or a window plays its own sound, so the Viewer only plays the sound of a Feed.
 _Avoid_: Source, input, scene
 
 **Inset**:
@@ -85,7 +85,7 @@ Something an Edit adds to its Pieces for a time: text, a picture, or a sound suc
 _Avoid_: Overlay, effect, Sticker
 
 **Subject**:
-What is recorded into a Clip: the Viewer, a whole screen, or one window of another program, each with its sound.
+What is recorded into a Clip: the main screen unless the user chooses otherwise, another screen, the Viewer, or one window of another program, each with its sound. It does not depend on the Exhibit.
 _Avoid_: Source, target, input
 
 **Voice**:

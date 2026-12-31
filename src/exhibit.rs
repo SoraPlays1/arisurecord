@@ -10,6 +10,8 @@ use crate::programs;
 pub enum Exhibit {
     #[default]
     Card,
+    /// Only what lies on top, while the card is off.
+    Nothing,
     /// A whole screen, by the name Windows gives it.
     Screen(String),
     /// A window, by the file of its program and its title when it was chosen. Both are needed to find
@@ -27,6 +29,7 @@ impl Exhibit {
     pub fn name(&self) -> String {
         match self {
             Self::Card => "Capture card".into(),
+            Self::Nothing => "Nothing".into(),
             Self::Screen(device) => {
                 let screen = capture::screens().into_iter().find(|screen| screen.device == *device);
                 screen.map_or("Screen".into(), |screen| screen.name)
@@ -51,7 +54,7 @@ impl Exhibit {
     /// What has to be captured now, if it is there.
     pub fn find(&self) -> Option<Subject> {
         match self {
-            Self::Card => None,
+            Self::Card | Self::Nothing => None,
             Self::Screen(device) => {
                 let there = capture::screens().iter().any(|screen| screen.device == *device);
                 there.then(|| Subject::Screen(device.clone()))

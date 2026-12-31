@@ -151,20 +151,19 @@ A PNG keeps its see-through parts, and the mouse reaches through them to what is
 
 ### Make clips
 
-Choose what to record with the buttons below **Start Recording** on the Controls card:
+Click **Record my whole screen** on the Controls card. The clip shows everything on your main screen, whether the capture card is on or off. The buttons below it choose something else:
 
-- **Picture:** what Arisurecord shows, with your camera, layout and pictures, but without the menus. It has the sound of what it shows, even while you have the game muted.
+- **Picture:** only what Arisurecord shows, with your camera, layout and pictures, but without the menus. It has the sound of what it shows, even while you have the game muted.
 - **Main screen:** everything you see on your main screen, with everything your PC plays.
 - **Other…:** another screen, or a single window such as your browser, with the sound of its program.
 
 #### Record your whole screen with the game on it
 
 1. Put the Arisurecord window on your main screen.
-2. Click **Main screen** on the Controls card.
-3. Click **Capture card: off** to start the capture card, unless it is on already. The key for it is G.
-4. Click **Start Recording**.
+2. Click **Capture card: off** to start the capture card, unless it is on already. The key for it is G.
+3. Click **Record my whole screen**.
 
-The clip shows your screen the way you see it. In full screen it shows only the game. When you press the Windows key or open another program, that is in the clip too, with the game behind or next to it.
+The clip shows your screen the way you see it. In full screen it shows only the game. When you press the Windows key or open another program, that is in the clip too, with the game behind or next to it. You can turn the capture card on and off during the recording.
 
 A clip of a screen also shows your private messages and everything else that appears there. Use **Picture** when you only want the game.
 

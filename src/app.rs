@@ -100,7 +100,7 @@ impl Settings {
         self.clips = self.clips.loaded();
         // The card can only be open once, and the rest would be of no use twice.
         let exhibit = &self.exhibit;
-        self.layout.inset.exhibit.take_if(|inset| inset == exhibit);
+        self.layout.inset.exhibit.take_if(|inset| inset == exhibit || *inset == Exhibit::Nothing);
         let old = std::mem::take(&mut self.microphone);
         if old != microphone::Settings::default() {
             let source = Source::Microphone(old.choice);
@@ -235,6 +235,12 @@ impl App {
             move || ctx.request_repaint()
         };
         let handle = handle(cc);
+        let mut settings = settings;
+        // In 0.13 that is what turning the card off led to, and nobody wants to see it.
+        let own = capture::screen_of(handle).map(Exhibit::Screen);
+        if !settings.clips.told && Some(&settings.exhibit) == own.as_ref() {
+            settings.exhibit = Exhibit::Nothing;
+        }
         let in_clips = Arc::new(AtomicBool::new(false));
         let at_once = Arc::new(AtomicBool::new(true));
         Ok(Self {
@@ -546,8 +552,13 @@ impl App {
         let clips = &self.settings.clips;
         let length = clip_menu::length_text(clips.seconds);
         let recording = self.recorder.recording().is_some();
-        let text = if recording { "Stop Recording" } else { "Start Recording" };
-        row(ui, &[(Action::Record, text, recording, "Record until you stop it")]);
+        let text = match &clips.subject {
+            _ if recording => "Stop Recording".into(),
+            Subject::MainScreen => "Record my whole screen".into(),
+            Subject::Viewer => "Record the picture".into(),
+            other => format!("Record {}", subject_name(other)),
+        };
+        row(ui, &[(Action::Record, &text, recording, "Record until you stop it")]);
         self.subject_controls(ui);
         let clips = &self.settings.clips;
         let help = format!("Keeps the last {length} ready, so you can save them");
@@ -592,10 +603,11 @@ impl App {
     /// Listens to the voices, and tells about problems during a recording.
     fn refresh_voices(&mut self) {
         let shows_card = self.shows_card();
+        let subject = self.settings.clips.subject.now();
         let problem = self.voices.refresh(voices::Around {
             feed: self.recorder.voices(),
             recording: self.recorder.recording().is_some(),
-            subject: &self.settings.clips.subject,
+            subject: &subject,
             // Next to the card, whose sound clips have anyway, the other picture is like every other
             // program on this PC.
             captured: self.video.status().captured.as_ref().filter(|_| !shows_card),
@@ -660,6 +672,10 @@ impl App {
         let mut chosen = None;
         menu(ui, "show", width, &name, |ui| {
             ui.set_max_width(330.0);
+            let is_nothing = exhibit == Exhibit::Nothing;
+            if ui.selectable_label(is_nothing, "Nothing").clicked() && !is_nothing {
+                chosen = Some(Exhibit::Nothing);
+            }
             theme::heading(ui, "Capture card");
             if status.cards.is_empty() {
                 ui.label("No capture cards or cameras found");
@@ -757,9 +773,12 @@ impl App {
         }
         if self.settings.exhibit == Exhibit::Card {
             let beside = self.settings.layout.inset.exhibit.clone();
-            let main = || Some(Exhibit::Screen(capture::screens().into_iter().next()?.device));
-            let Some(other) = self.before_card.take().or(beside).or_else(main) else { return };
-            self.show(other);
+            let main = capture::screens().into_iter().next().map(|main| main.device);
+            let own = capture::screen_of(self.handle).map(Exhibit::Screen);
+            let others = [self.before_card.take(), beside, main.map(Exhibit::Screen)];
+            // On its own screen the window would show itself again and again.
+            let other = others.into_iter().flatten().find(|other| Some(other) != own.as_ref());
+            self.show(other.unwrap_or(Exhibit::Nothing));
         }
         self.settings.layout.inset.exhibit.take_if(|inset| *inset == Exhibit::Card);
     }
@@ -774,14 +793,42 @@ impl App {
         }
         self.settings.layout.inset.exhibit.take_if(|inset| *inset == own);
         let text = format!("Clips now show everything on your {}, with your game.", own.name());
-        self.settings.clips.subject = Subject::Screen(device);
+        self.settings.clips.subject = Subject::of_screen(&device);
         self.tell(ClipNews::Problem(text));
     }
 
     /// Whether the window is on the screen that clips show.
     fn is_in_clips(&self) -> bool {
-        matches!(&self.settings.clips.subject, Subject::Screen(device)
-            if capture::screen_of(self.handle).as_ref() == Some(device))
+        matches!(self.settings.clips.subject.now(), Subject::Screen(device)
+            if capture::screen_of(self.handle).as_ref() == Some(&device))
+    }
+
+    /// Stops showing the screen that the window is on.
+    fn stop_showing_itself(&mut self) {
+        let own = capture::screen_of(self.handle).map(Exhibit::Screen);
+        if Some(&self.settings.exhibit) == own.as_ref() {
+            self.show(Exhibit::Nothing);
+        }
+        self.settings.layout.inset.exhibit.take_if(|inset| Some(&*inset) == own.as_ref());
+    }
+
+    /// Says once that clips show the whole screen, because private things can be on it.
+    fn tell_about_clips(&mut self, ctx: &egui::Context, top: f32) -> f32 {
+        let clips = &mut self.settings.clips;
+        // Whoever has chosen something else knows about it.
+        clips.told |= clips.subject != Subject::MainScreen;
+        if clips.told {
+            return top;
+        }
+        let text =
+            "Clips show your whole main screen, so messages that pop up there are in them too.";
+        let area = notice(ctx, Id::unique("about clips"), top, text, |ui| {
+            clips.told |= ui.button("OK").clicked();
+            if ui.button("Only the picture").clicked() {
+                clips.subject = Subject::Viewer;
+            }
+        });
+        area.bottom() + 8.0
     }
 
     fn swap_pictures(&mut self) {
@@ -796,6 +843,7 @@ impl App {
         std::mem::swap(second, &mut self.settings.exhibit);
         let mut first = second.clone();
         inset.swap(&mut first, &mut self.video, &mut self.screen, &mut self.at_once);
+        self.settings.layout.inset.exhibit.take_if(|inset| *inset == Exhibit::Nothing);
     }
 
     /// Whether one of the pictures is of the screen that the window is on.
@@ -923,7 +971,7 @@ impl App {
         if let Some(main) = screens.first() {
             let help =
                 "Clips show everything on this screen, with the game when Arisurecord is on it";
-            offered.push((Subject::Screen(main.device.clone()), &main.name, help));
+            offered.push((Subject::MainScreen, &main.name, help));
         }
         let room = ui.available_width() - ui.spacing().item_spacing.x * offered.len() as f32;
         // The names of screens are longer than the first word.
@@ -941,11 +989,7 @@ impl App {
                     self.settings.clips.subject = offered;
                 }
             }
-            let name = match &subject {
-                _ if !is_other => "Other…".into(),
-                Subject::Screen(device) => Exhibit::Screen(device.clone()).name(),
-                subject => clips::label(subject),
-            };
+            let name = if is_other { subject_name(&subject) } else { "Other…".into() };
             let button = egui::Button::new(name).selected(is_other).truncate();
             let help = "Clips show another screen or a single program";
             self.clip_menu(&ui.add_sized(size, button).on_hover_text(help), recording);
@@ -966,9 +1010,10 @@ impl App {
     fn show_settings(&mut self, ctx: &egui::Context) {
         use settings_page::Request;
         let game = self.screen.image().map_or(vec2(1920.0, 1080.0), |(_, size)| size);
+        let screen = self.settings.clips.subject.screen_size();
         let around = settings_page::Around {
             hotkeys: &self.hotkeys,
-            size: ClipView::size_for(game),
+            size: screen.unwrap_or_else(|| ClipView::size_for(game)),
             recording: self.recorder.recording().is_some(),
         };
         let Settings { clips, keys, .. } = &mut self.settings;
@@ -998,8 +1043,9 @@ impl App {
             self.recorder.stop();
         } else {
             self.clip_news = None;
-            self.recorder.start(&self.settings.clips);
-            if let Subject::Screen(recorded) = &self.settings.clips.subject
+            let clips = self.settings.clips.now();
+            self.recorder.start(&clips);
+            if let Subject::Screen(recorded) = &clips.subject
                 && self.shows_card()
                 && !self.is_in_clips()
             {
@@ -1070,7 +1116,7 @@ impl App {
                 }
             }
         }
-        self.recorder.refresh(&self.settings.clips);
+        self.recorder.refresh(&self.settings.clips.now());
 
         let feed = self.recorder.viewer();
         self.in_clips.store(feed.is_some(), Ordering::Relaxed);
@@ -1428,19 +1474,43 @@ impl eframe::App for App {
         }
 
         let mut notices_end = 24.0;
-        if let Some((title, hint)) = message(&status, &self.settings.exhibit) {
+        let mut message = message(&status, &self.settings.exhibit);
+        let is_off = self.settings.exhibit == Exhibit::Nothing;
+        let has_problem = message.is_some() && !is_off;
+        if is_off && self.is_in_clips() {
+            let hint = "Click Capture card to start it. Your clips show this whole screen anyway.";
+            message = Some(("The capture card is off".into(), hint.into()));
+        }
+        if let Some((title, hint)) = message {
             let middle = scene.game.clip.center();
             let font = FontId::proportional;
             let painter = ui.painter();
             painter.text(middle, Align2::CENTER_BOTTOM, title, font(26.0), Color32::WHITE);
             let below = middle + vec2(0.0, 10.0);
             painter.text(below, Align2::CENTER_TOP, hint, font(16.0), Color32::GRAY);
+        }
+        if has_problem {
+            // One thing at a time.
         } else if active && self.shows_itself() {
             // Unlike the others this is no problem for some people, so it goes away by itself.
-            let text = "Arisurecord shows the screen it is on, so it shows itself again and again. \
-                        To get this screen into your clips, just record it.";
+            let in_clips = self.is_in_clips();
+            let text = match in_clips {
+                true => {
+                    "Arisurecord shows the screen it is on, so it shows itself again and again. \
+                     Your clips have the whole screen anyway."
+                }
+                false => {
+                    "Arisurecord shows the screen it is on, so it shows itself again and again. \
+                     To get this screen into your clips, just record it."
+                }
+            };
             let area = notice(&ctx, Id::unique("sound"), notices_end, text, |ui| {
-                if self.recorder.recording().is_none() && ui.button("Record this screen").clicked()
+                if in_clips {
+                    if ui.button("Stop showing it").clicked() {
+                        self.stop_showing_itself();
+                    }
+                } else if self.recorder.recording().is_none()
+                    && ui.button("Record this screen").clicked()
                 {
                     self.record_own_screen();
                 }
@@ -1465,6 +1535,9 @@ impl eframe::App for App {
                 notices_end = area.bottom() + 8.0;
                 ctx.request_repaint_after(left.max(Duration::from_millis(100)));
             }
+        }
+        if !full {
+            notices_end = self.tell_about_clips(&ctx, notices_end);
         }
         notices_end = self.show_clip_news(&ctx, notices_end);
         self.show_recording(&ctx);
@@ -1740,6 +1813,14 @@ fn other_exhibits(
     }
 }
 
+/// What a button calls it.
+fn subject_name(subject: &Subject) -> String {
+    match subject {
+        Subject::Screen(device) => Exhibit::Screen(device.clone()).name(),
+        other => clips::label(other),
+    }
+}
+
 fn look_around() -> clip_menu::Choices {
     clip_menu::Choices {
         screens: capture::screens(),
@@ -1794,6 +1875,9 @@ fn effects_panel(ui: &mut egui::Ui, effects: &mut Effects) {
 
 /// What to say in place of the picture, as a title and a hint.
 fn message(status: &video::Status, exhibit: &Exhibit) -> Option<(String, String)> {
+    if *exhibit == Exhibit::Nothing {
+        return Some(("The capture card is off".into(), "Click Capture card to start it.".into()));
+    }
     if status.phase == Phase::Live {
         return None;
     }

@@ -688,7 +688,7 @@ pub fn cannot_save(problem: &str) -> String {
 fn start_sources(subject: &Subject, feed: &Feed, quit: &Arc<AtomicBool>) -> Vec<JoinHandle<()>> {
     let sounds = match subject {
         Subject::Viewer => return Vec::new(),
-        Subject::Screen(_) => Sounds::Everything,
+        Subject::MainScreen | Subject::Screen(_) => Sounds::Everything,
         Subject::Window(window) => Sounds::Process(window.process()),
     };
     let (pictures, of, stop) = (feed.clone(), subject.clone(), quit.clone());
@@ -894,7 +894,11 @@ mod tests {
     fn records_from_start_to_stop() {
         let _turn = turn();
         let folder = Folder::new("record");
-        let clips = Clips { folder: Some(folder.0.join("Not there yet")), ..Clips::default() };
+        let clips = Clips {
+            subject: Subject::Viewer,
+            folder: Some(folder.0.join("Not there yet")),
+            ..Clips::default()
+        };
         let mut recorder = Recorder::new(|| ());
         recorder.refresh(&clips);
         assert!(recorder.viewer().is_none(), "nothing runs until it is needed");
@@ -927,8 +931,13 @@ mod tests {
         for (video_type, fps) in [(VideoType::Mkv, 60), (VideoType::Mov, 60), (VideoType::Mkv, 30)]
         {
             let folder = Folder::new(video_type.extension());
-            let clips =
-                Clips { folder: Some(folder.0.clone()), video_type, fps, ..Clips::default() };
+            let clips = Clips {
+                subject: Subject::Viewer,
+                folder: Some(folder.0.clone()),
+                video_type,
+                fps,
+                ..Clips::default()
+            };
             let mut recorder = Recorder::new(|| ());
             recorder.start(&clips);
             play(&recorder.viewer().unwrap(), clock::now(), 2600 * MS);
@@ -956,7 +965,8 @@ mod tests {
     fn voice_is_in_the_clip_when_it_was_spoken() {
         let _turn = turn();
         let folder = Folder::new("voice");
-        let clips = Clips { folder: Some(folder.0.clone()), ..Clips::default() };
+        let clips =
+            Clips { subject: Subject::Viewer, folder: Some(folder.0.clone()), ..Clips::default() };
         let mut recorder = Recorder::new(|| ());
         recorder.start(&clips);
         let (game, voice) = (recorder.viewer().unwrap(), recorder.voices().unwrap());
@@ -985,8 +995,13 @@ mod tests {
     fn saves_what_has_just_happened() {
         let _turn = turn();
         let folder = Folder::new("last");
-        let mut clips =
-            Clips { folder: Some(folder.0.clone()), keep: true, seconds: 2, ..Clips::default() };
+        let mut clips = Clips {
+            subject: Subject::Viewer,
+            folder: Some(folder.0.clone()),
+            keep: true,
+            seconds: 2,
+            ..Clips::default()
+        };
         let mut recorder = Recorder::new(|| ());
         recorder.refresh(&clips);
         let feed = recorder.viewer().unwrap();
@@ -1030,7 +1045,8 @@ mod tests {
     fn closing_the_app_completes_the_file() {
         let _turn = turn();
         let folder = Folder::new("close");
-        let clips = Clips { folder: Some(folder.0.clone()), ..Clips::default() };
+        let clips =
+            Clips { subject: Subject::Viewer, folder: Some(folder.0.clone()), ..Clips::default() };
         let mut recorder = Recorder::new(|| ());
         recorder.start(&clips);
         play(&recorder.viewer().unwrap(), clock::now(), 1500 * MS);
@@ -1085,7 +1101,8 @@ mod tests {
         let _turn = turn();
         let folder = Folder::new("problems");
         std::fs::write(&folder.0, b"a file, not a folder").unwrap();
-        let clips = Clips { folder: Some(folder.0.clone()), ..Clips::default() };
+        let clips =
+            Clips { subject: Subject::Viewer, folder: Some(folder.0.clone()), ..Clips::default() };
         let mut recorder = Recorder::new(|| ());
         recorder.start(&clips);
         play(&recorder.viewer().unwrap(), clock::now(), 700 * MS);
