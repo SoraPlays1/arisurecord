@@ -1,6 +1,7 @@
 //! A sound people can see and change: its name, a row of hearts that shows how loud it is now, a
 //! button that switches it off, a volume slider, and a menu.
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -61,6 +62,17 @@ pub struct Strip<'a> {
     pub volume: f32,
     pub loudest: f32,
     pub level: &'a Level,
+    /// Whether what it hears now is let through. The hearts are grey otherwise.
+    pub gets_through: bool,
+    /// Whether its filter is on, if it has one.
+    pub filter: Option<bool>,
+}
+
+/// The menus it can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Filter,
+    Settings,
 }
 
 /// What the person did.
@@ -70,13 +82,14 @@ pub enum Change {
     Volume(f32),
 }
 
-/// Shows one sound. Also returns whether its menu is open.
+/// Shows one sound. Also returns which of its menus is open.
 pub fn strip(
     ui: &mut egui::Ui,
     strip: &Strip,
-    menu: impl FnOnce(&mut egui::Ui),
-) -> (Option<Change>, bool) {
-    let mut change = None;
+    mut menu: impl FnMut(&mut egui::Ui, Menu),
+) -> (Option<Change>, Option<Menu>) {
+    const FILTER_WIDTH: f32 = 46.0;
+    let (mut change, mut open) = (None, None);
     let colors = theme::colors(ui.ctx());
     let spacing = ui.spacing_mut();
     spacing.interact_size.y = 16.0;
@@ -95,9 +108,9 @@ pub fn strip(
             });
         });
     });
-    meter(ui, strip.level, strip.on);
+    meter(ui, strip.level, strip.on && strip.gets_through);
     ui.spacing_mut().interact_size.y = 20.0;
-    let open = ui.horizontal(|ui| {
+    ui.horizontal(|ui| {
         let size = vec2(28.0, 20.0);
         let inks = colors.on_button;
         let color = if strip.on { inks.text } else { inks.faint };
@@ -112,31 +125,54 @@ pub fn strip(
             change = Some(Change::Switch);
         }
 
-        ui.spacing_mut().slider_width =
-            (ui.available_width() - size.x - ui.spacing().item_spacing.x).max(40.0);
+        let gap = ui.spacing().item_spacing.x;
+        let buttons = size.x + gap + strip.filter.map_or(0.0, |_| FILTER_WIDTH + gap);
+        let width = (ui.available_width() - buttons).max(40.0);
         let mut percent = (strip.volume * 100.0).round();
-        let slider = Slider::new(&mut percent, 0.0..=strip.loudest * 100.0).show_value(false);
-        let slider = ui.add(slider).on_hover_text("Volume");
-        // On the slider's own round handle.
-        let ends = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
-        let at = pos2(egui::lerp(ends, strip.volume / strip.loudest), slider.rect.center().y + 0.5);
-        Suit::Heart.paint(ui.painter(), at, 9.0, inks.title);
-        if slider.changed() {
+        let volume = slider(ui, &mut percent, 0.0..=strip.loudest * 100.0, width);
+        if volume.on_hover_text("Volume").changed() {
             change = Some(Change::Volume(percent / 100.0));
         }
 
-        let button = ui
-            .add(Button::new(Icon::Settings.text(ui.ctx())).min_size(size))
-            .on_hover_text("Settings");
-        Popup::from_toggle_button_response(&button)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.reset_style();
-                menu(ui);
-            })
-            .is_some()
+        let mut with_menu = |ui: &mut egui::Ui, button: Button, hint: &str, this: Menu| {
+            let button = ui.add(button).on_hover_text(hint);
+            let shown = Popup::from_toggle_button_response(&button)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.reset_style();
+                    menu(ui, this);
+                });
+            if shown.is_some() {
+                open = Some(this);
+            }
+        };
+        if let Some(on) = strip.filter {
+            let button = Button::new(RichText::new("Filter").size(12.0))
+                .selected(on)
+                .min_size(vec2(FILTER_WIDTH, size.y));
+            with_menu(ui, button, "Leave out the noise around you", Menu::Filter);
+        }
+        let button = Button::new(Icon::Settings.text(ui.ctx())).min_size(size);
+        with_menu(ui, button, "Settings", Menu::Settings);
     });
-    (change, open.inner)
+    (change, open)
+}
+
+/// A slider with a heart on its handle.
+pub fn slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    width: f32,
+) -> egui::Response {
+    ui.spacing_mut().slider_width = width;
+    let slider = ui.add(Slider::new(value, range.clone()).show_value(false));
+    // On the slider's own round handle.
+    let ends = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
+    let share = (*value - range.start()) / (range.end() - range.start());
+    let at = pos2(egui::lerp(ends, share), slider.rect.center().y + 0.5);
+    Suit::Heart.paint(ui.painter(), at, 9.0, theme::colors(ui.ctx()).on_button.title);
+    slider
 }
 
 /// Puts `count` sounds side by side and below each other, as many as there is room for. The rest can
@@ -176,7 +212,7 @@ pub fn inputs<'a>(
     }
 }
 
-/// A row of hearts that light up as it gets louder.
+/// A row of hearts that light up as it gets louder. They are grey if none of it is heard.
 pub fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter();

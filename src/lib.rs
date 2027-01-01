@@ -20,6 +20,8 @@ pub mod exhibit;
 pub mod export;
 pub mod extras;
 pub mod files;
+pub mod filter;
+pub mod filter_menu;
 pub mod footage;
 pub mod gpu;
 pub mod hotkeys;
@@ -53,6 +55,7 @@ pub mod track;
 pub mod update;
 pub mod video;
 pub mod voices;
+pub mod wav;
 
 /// Also the name of the folder Windows keeps the settings in.
 pub const NAME: &str = "Arisurecord";

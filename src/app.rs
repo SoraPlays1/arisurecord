@@ -109,8 +109,8 @@ impl Settings {
         if old != microphone::Settings::default() {
             let source = Source::Microphone(old.choice);
             self.voices = vec![
-                Voice { source, on: old.on, volume: old.volume },
-                Voice { source: Source::Desktop, on: true, volume: 1.0 },
+                Voice { on: old.on, volume: old.volume, ..Voice::new(source) },
+                Voice::new(Source::Desktop),
             ];
         }
         self
@@ -515,9 +515,11 @@ impl App {
             volume: self.settings.volume,
             loudest: 1.0,
             level: &self.level,
+            gets_through: true,
+            filter: None,
         };
         let mut choice = self.settings.sound.clone();
-        let (change, _) = mixer::strip(ui, &strip, |ui| {
+        let (change, _) = mixer::strip(ui, &strip, |ui, _| {
             let automatic = "Automatic (the card's own sound)";
             mixer::inputs(ui, &mut choice, automatic, status.sounds.iter());
         });
@@ -2065,9 +2067,16 @@ mod tests {
         assert_eq!(settings.layout.stickers.len(), 1);
         assert!(settings.layout.camera.is_some());
         let choice = SoundChoice::Input { name: "Mic In".into(), id: "{0}.{1}".into() };
-        let microphone = Voice { source: Source::Microphone(choice), on: true, volume: 0.7 };
-        let desktop = Voice { source: Source::Desktop, on: true, volume: 1.0 };
+        let microphone = Voice { volume: 0.7, ..Voice::new(Source::Microphone(choice)) };
+        let desktop = Voice::new(Source::Desktop);
         assert_eq!(settings.voices, [microphone, desktop]);
+
+        // Voices from before there were filters get the usual one.
+        let old = "(voices:[(source:Microphone(Auto),on:false,volume:0.5)])";
+        storage.0.insert("settings".into(), old.into());
+        let old: Settings = eframe::get_value(&storage, "settings").unwrap();
+        let usual = Voice::new(Source::Microphone(SoundChoice::Auto));
+        assert_eq!(old.loaded().voices, [Voice { on: false, volume: 0.5, ..usual }]);
 
         // Afterwards the voices count, also those that were removed.
         let mut storage = Saved::default();

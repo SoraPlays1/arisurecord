@@ -447,6 +447,11 @@ fn voice_tab(
 
     theme::tick(ui, &mut magic.chime, "Play a short sound when it has heard me");
 
+    theme::heading(ui, "Noise around me");
+    let help = "To leave typing, fans and other people out of your clips, close these settings and \
+                click Filter next to your microphone on the Sound card.";
+    note(ui, help, false);
+
     if around.listening.languages.len() > 1 {
         theme::heading(ui, "Language");
         ui.horizontal_wrapped(|ui| {

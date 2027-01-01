@@ -15,6 +15,7 @@ Shows your capture card's picture and sound on your PC. It is a lightweight alte
 - Records clips of the game, a whole screen or any window, with your voice and your friends' voices
 - Keeps the last moments ready in a replay buffer, so you can save something great after it happened
 - Takes a clip when you say your own magic words, such as "Alice, clip that"
+- Leaves typing, fans and other noise around your microphone out of your clips
 - Has a library where you watch your clips, trim and cut them, put them together, and add text, pictures and music
 - Lets you choose your own keys
 - Updates itself with one click
@@ -197,6 +198,20 @@ Arisurecord listens to your microphone the whole time it is open, so that the he
 
 The added sounds only go into clips. Arisurecord never plays them, so friends in Discord hear you through Discord alone.
 
+#### Leave the noise around you out of clips
+
+Click **Filter** next to your microphone on the Sound card.
+
+- **Leave out noise:** **Less noise** takes out steady noise, such as a fan, and is on from the start. **Only my voice** also makes your clips silent while you don't speak, so typing and mouse clicks are gone between your words. Choose **Off** if you sing or play an instrument.
+- **Leave out quiet sounds:** drag the heart to the right to leave out people further away, a TV, or friends on your speakers. The hearts turn gray while something is left out. Speak as quietly as you ever do: if they stay gray then, drag it back a little.
+- **Hear how I sound:** speak for five seconds, and Arisurecord plays it back as it would be in a clip. Then choose something else and click **Hear it again** to compare. It is never saved.
+
+Three things to know:
+
+- While you speak, steady noise is gone too, but loud typing can still be heard under your words.
+- Somebody who is as loud as you are in your microphone cannot be left out. If your friends come from your speakers, use headphones.
+- The filter is only for clips. Discord has a noise filter of its own, in its voice settings. Arisurecord still listens to everything for your magic words.
+
 #### Record or save a replay
 
 There are two ways to make a clip, and you can use both at the same time:
@@ -270,6 +285,8 @@ Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for
 | The game goes on top of my layout | The picture has no see-through window. Save it as a PNG with the game's area erased. |
 | My friends are not in my clips | Watch the hearts next to **Desktop** while they speak. If it is switched off, click its speaker. |
 | My voice is not in my clips | Speak and watch the hearts next to **Microphone**. If they stay dark, check the microphone's own mute button, or click the wheel and choose another microphone. |
+| Noise or other people are in my clips | Click **Filter** next to your microphone, choose **Only my voice**, and drag the heart under **Leave out quiet sounds** to the right. |
+| Parts of my voice are missing in my clips | Click **Filter** next to your microphone. Drag the heart under **Leave out quiet sounds** to the left, or choose **Less noise**. |
 | "Windows is blocking your microphone" | In Windows, open **Settings > Privacy & security > Microphone** and allow desktop apps to use it. |
 | My headset sounds worse while I record | Many Bluetooth headsets do that while their microphone is in use. Choose another microphone, or leave yours out. |
 | The game is not in a clip of my screen | Arisurecord has to be on the screen that you record, and it must not be minimised. If you muted the game, its sound is missing too. |
@@ -295,3 +312,5 @@ To check a card in detail, close Arisurecord and run `cargo run --release --exam
 ## Licence
 
 [MIT](LICENSE)
+
+The microphone's filter uses the neural network of [RNNoise](https://gitlab.xiph.org/xiph/rnnoise) through [nnnoiseless](https://github.com/jneem/nnnoiseless), under [its own licence](docs/rnnoise-licence.txt).

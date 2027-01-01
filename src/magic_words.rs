@@ -1,18 +1,18 @@
 //! Takes a clip when the person says words that they have chosen themselves.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-use windows::core::{PCWSTR, Result};
+use windows::core::Result;
 
+use crate::audio::RATE;
 use crate::devices::{Card, Sound, SoundChoice};
 use crate::keys::Action;
 use crate::microphone::{self, Microphone};
 use crate::mixer::Level;
 use crate::speech::{self, Care, Language, Speech, spoken};
+use crate::wav::{self, Playing};
 
 /// Nobody says them twice in such a short time and means it.
 const PAUSE: Duration = Duration::from_secs(2);
@@ -215,22 +215,15 @@ impl MagicWords {
 
 /// Plays a short, quiet sound, like two notes of a music box. It does not wait for the end.
 fn chime() {
-    static FILE: OnceLock<Vec<u8>> = OnceLock::new();
-    let file = FILE.get_or_init(chime_file);
-    let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT;
-    unsafe {
-        let _ = PlaySoundW(PCWSTR(file.as_ptr().cast()), None, flags);
-    }
+    Playing::start(wav::file(chime_sound())).leave();
 }
 
-/// The chime as Windows wants it, a whole WAV file.
-fn chime_file() -> Vec<u8> {
+fn chime_sound() -> impl Iterator<Item = f32> {
     use std::f32::consts::TAU;
-    const RATE: u32 = 48_000;
     /// The pitch of each note, and when it begins.
     const NOTES: [(f32, f32); 2] = [(1318.5, 0.0), (1975.5, 0.09)];
     const SECONDS: f32 = 0.5;
-    let sample = |i: usize| {
+    (0..(SECONDS * RATE as f32) as usize).map(|i| {
         let time = i as f32 / RATE as f32;
         let note = |(pitch, begins): (f32, f32)| {
             let since = time - begins;
@@ -242,24 +235,8 @@ fn chime_file() -> Vec<u8> {
         };
         // Without a click at the end.
         let fade = ((SECONDS - time) / 0.03).clamp(0.0, 1.0);
-        (NOTES.into_iter().map(note).sum::<f32>() * fade * 0.1 * 32767.0) as i16
-    };
-    let sound: Vec<u8> =
-        (0..(SECONDS * RATE as f32) as usize).map(sample).flat_map(i16::to_le_bytes).collect();
-    let length = sound.len() as u32;
-    let mut file = Vec::with_capacity(44 + sound.len());
-    file.extend(b"RIFF");
-    file.extend((36 + length).to_le_bytes());
-    file.extend(b"WAVEfmt ");
-    // The kind of sound, one side, samples and bytes in a second, bytes and bits in a sample.
-    file.extend(16u32.to_le_bytes());
-    file.extend([1u16, 1].into_iter().flat_map(u16::to_le_bytes));
-    file.extend([RATE, RATE * 2].into_iter().flat_map(u32::to_le_bytes));
-    file.extend([2u16, 16].into_iter().flat_map(u16::to_le_bytes));
-    file.extend(b"data");
-    file.extend(length.to_le_bytes());
-    file.extend(sound);
-    file
+        NOTES.into_iter().map(note).sum::<f32>() * fade * 0.1
+    })
 }
 
 #[cfg(test)]
@@ -361,23 +338,11 @@ mod tests {
 
     #[test]
     fn chime_is_short_and_quiet() {
-        let file = chime_file();
-        let sound: Vec<i16> =
-            file[44..].as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s)).collect();
+        let sound = wav::tests::read(&wav::file(chime_sound()));
         let length = Duration::from_secs_f32(sound.len() as f32 / 48_000.0);
         assert!(length < CHIME_LENGTH, "{length:?}");
         let loudest = sound.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!((2_000..8_000).contains(&loudest), "{loudest}");
         assert!(sound.last().unwrap().abs() < 20 && sound[0] == 0);
-        // What Windows needs to know before it can play this. Playing it here would disturb the
-        // test that looks for programs with sound.
-        let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
-        assert_eq!([&file[..4], &file[8..16], &file[36..40]], [&b"RIFF"[..], b"WAVEfmt ", b"data"]);
-        assert_eq!((number(4), number(40)), (file.len() as u32 - 8, file.len() as u32 - 44));
-        assert_eq!(
-            [number(16), number(20), number(24), number(28)],
-            [16, 0x1_0001, 48_000, 96_000]
-        );
-        assert_eq!(number(32), 0x10_0002);
     }
 }

@@ -23,6 +23,7 @@ use windows::core::{Result, w};
 
 use crate::audio::{Event, Gain, Input, Listener, receive};
 use crate::devices::{self, Card, Sound, SoundChoice};
+use crate::filter::{self, Filter};
 
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// Many microphones send complete silence while nobody speaks. After this long without any sound at
@@ -112,10 +113,15 @@ impl Problem {
 struct Shared {
     wanted: Mutex<Wanted>,
     changed: AtomicBool,
+    filter: Mutex<filter::Settings>,
     volume: AtomicU32,
     status: Mutex<Status>,
     peak: AtomicU32,
+    /// Whether the filter lets through what is heard now.
+    gets_through: AtomicBool,
     listener: Mutex<Option<Listener>>,
+    /// Is given everything as it is, before the filter and the volume.
+    raw_listener: Mutex<Option<Listener>>,
     quit: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -132,10 +138,13 @@ impl Microphone {
         let shared = Arc::new(Shared {
             wanted: Mutex::default(),
             changed: AtomicBool::new(false),
+            filter: Mutex::new(filter::Settings::OFF),
             volume: AtomicU32::new(1f32.to_bits()),
             status: Mutex::default(),
             peak: AtomicU32::new(0),
+            gets_through: AtomicBool::new(true),
             listener: Mutex::new(None),
+            raw_listener: Mutex::new(None),
             quit: AtomicBool::new(false),
             wake: Box::new(wake),
         });
@@ -164,18 +173,34 @@ impl Microphone {
         self.shared.volume.store(volume.to_bits(), Ordering::Relaxed);
     }
 
-    /// Passes on what the microphone hears, at the chosen volume.
+    /// What to leave out of it. Nothing is, before this is called.
+    pub fn set_filter(&self, filter: filter::Settings) {
+        *self.shared.filter.lock().unwrap() = filter;
+    }
+
+    /// Passes on what the microphone hears, filtered and at the chosen volume.
     pub fn listen(&self, listener: Option<Listener>) {
         *self.shared.listener.lock().unwrap() = listener;
+    }
+
+    /// Passes on everything the microphone hears, before the filter and the volume.
+    pub fn listen_raw(&self, listener: Option<Listener>) {
+        *self.shared.raw_listener.lock().unwrap() = listener;
     }
 
     pub fn status(&self) -> Status {
         self.shared.status.lock().unwrap().clone()
     }
 
-    /// The loudest sample since last asked, from 0 to 1.
+    /// The loudest sample since last asked, from 0 to 1. Noise is not in it any more, but all that
+    /// the filter leaves out because it is no voice, or too quiet.
     pub fn peak(&self) -> f32 {
         f32::from_bits(self.shared.peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// Whether the filter lets through what is heard now.
+    pub fn gets_through(&self) -> bool {
+        self.shared.gets_through.load(Ordering::Relaxed)
     }
 }
 
@@ -208,7 +233,7 @@ fn run(shared: &Shared, nudge: &Event) {
     let Ok(devices) = devices else { return };
     let mut open: Option<Open> = None;
     let mut check_at = Instant::now();
-    let (mut silence, mut voice, mut gain) = (Vec::new(), Vec::new(), Gain::default());
+    let (mut silence, mut way) = (Vec::new(), Way::default());
     let mut wanted = Wanted::default();
     while !shared.quit.load(Ordering::Acquire) {
         if shared.changed.swap(false, Ordering::AcqRel) {
@@ -236,6 +261,7 @@ fn run(shared: &Shared, nudge: &Event) {
                     Some(sound) if !wanted.allows(&sound) => found = Some(sound),
                     Some(sound) => match listen_to(&devices, sound) {
                         Ok(input) => {
+                            way.filter.clear();
                             let opened = Instant::now();
                             open = Some(Open { input, preferred, opened, heard: false });
                         }
@@ -260,25 +286,45 @@ fn run(shared: &Shared, nudge: &Event) {
         events.extend(open.as_ref().map(|open| open.input.stream.ready.0));
         unsafe { WaitForMultipleObjects(&events, false, 100) };
         let Some(Open { input, heard, .. }) = &mut open else { continue };
-        let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-        let mut peak = f32::from_bits(shared.peak.load(Ordering::Relaxed));
-        let mut listener = shared.listener.lock().unwrap();
         let result = receive(&input.capture, &mut silence, |time, sound| {
             *heard = *heard || sound.iter().any(|&s| s != 0.0);
-            voice.clear();
-            voice.extend_from_slice(sound);
-            center(&mut voice);
-            gain.apply(volume, &mut voice);
-            peak = voice.iter().fold(peak, |peak, s| peak.max(s.abs()));
-            if let Some(listener) = listener.as_mut() {
-                listener(time, &voice);
-            }
+            way.pass(shared, time, sound);
         });
-        drop(listener);
-        shared.peak.store(peak.to_bits(), Ordering::Relaxed);
         if result.is_err() {
             open = None;
         }
+    }
+}
+
+/// What happens to sound on its way from the microphone to a clip.
+#[derive(Default)]
+struct Way {
+    voice: Vec<f32>,
+    filter: Filter,
+    gain: Gain,
+}
+
+impl Way {
+    fn pass(&mut self, shared: &Shared, time: i64, sound: &[f32]) {
+        let Self { voice, filter, gain } = self;
+        voice.clear();
+        voice.extend_from_slice(sound);
+        center(voice);
+        if let Some(listener) = shared.raw_listener.lock().unwrap().as_mut() {
+            listener(time, voice);
+        }
+        let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+        let settings = *shared.filter.lock().unwrap();
+        let mut listener = shared.listener.lock().unwrap();
+        let loudest = filter.push(&settings, volume, time, voice, |time, voice| {
+            gain.apply(volume, voice);
+            if let Some(listener) = listener.as_mut() {
+                listener(time, voice);
+            }
+        });
+        let peak = f32::from_bits(shared.peak.load(Ordering::Relaxed)).max(loudest * volume);
+        shared.peak.store(peak.to_bits(), Ordering::Relaxed);
+        shared.gets_through.store(filter.is_open(), Ordering::Relaxed);
     }
 }
 

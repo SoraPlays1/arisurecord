@@ -100,6 +100,10 @@ _Avoid_: Source, target, input
 A sound that goes into a Clip on top of the Subject's own: a microphone, the Desktop, or a single program. Each has its own volume, and the user can add, remove or leave out any of them. The Viewer never plays a Voice, so it is not part of a Share.
 _Avoid_: Source, track, channel
 
+**Filter**:
+What is left out of a microphone before it goes into a Clip: noise, everything while nobody speaks, or whatever is too quiet. It only changes sound, and only in Clips, so a Share and Magic Words are not affected.
+_Avoid_: Effect, noise cancellation, noise gate, sensitivity
+
 **Desktop**:
 The Voice with everything the PC plays, such as friends in a Discord call or music. It leaves out whatever is in the Clip already, so nothing is heard twice.
 _Avoid_: System sound, loopback, PC audio

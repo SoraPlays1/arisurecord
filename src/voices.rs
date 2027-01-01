@@ -9,9 +9,11 @@ use windows::core::Result;
 
 use crate::capture::Subject;
 use crate::devices::{Card, Sound, SoundChoice};
+use crate::filter;
+use crate::filter_menu::{self, SoundCheck};
 use crate::layout_menu::note;
 use crate::microphone::{self, Microphone, Problem};
-use crate::mixer::{self, Level, Strip};
+use crate::mixer::{self, Level, Menu, Strip};
 use crate::pc_sound::{self, Sounds};
 use crate::programs;
 use crate::recorder::Feed;
@@ -40,14 +42,17 @@ pub struct Voice {
     pub on: bool,
     /// 1 leaves it as loud as it is.
     pub volume: f32,
+    /// What to leave out of it, which only matters for a microphone.
+    #[serde(default)]
+    pub filter: filter::Settings,
 }
 
 impl Voice {
     /// Voices are often quiet next to a game, so they can be made louder than they are.
     const LOUDEST: f32 = 2.0;
 
-    fn new(source: Source) -> Self {
-        Self { source, on: true, volume: 1.0 }
+    pub fn new(source: Source) -> Self {
+        Self { source, on: true, volume: 1.0, filter: filter::Settings::default() }
     }
 
     /// What people have who never changed anything: themselves, and friends in a call.
@@ -141,8 +146,9 @@ struct Line {
     voice: Voice,
     ear: Ear,
     level: Level,
-    /// Whether its menu is open. The person would then like to see that it works.
+    /// Whether one of its menus is open. The person would then like to see that it works.
     trying: bool,
+    check: SoundCheck,
     /// What the person was told during this recording.
     told: Option<Problem>,
 }
@@ -219,6 +225,7 @@ impl Voices {
         first.push(Voice::new(Source::Exhibit));
         for mut voice in first.into_iter().take(1).chain(others) {
             voice.volume = voice.volume.clamp(0.0, Voice::LOUDEST);
+            voice.filter.quietest = voice.filter.quietest.clamp(filter::Settings::EVERYTHING, 0.0);
             all.add(voice)?;
         }
         Ok(all)
@@ -232,9 +239,9 @@ impl Voices {
             }
             _ => Ear::Pc(pc_sound::Ear::default()),
         };
-        let (id, level) = (self.next, Level::default());
+        let (id, level, check) = (self.next, Level::default(), SoundCheck::default());
         self.next += 1;
-        self.lines.push(Line { id, voice, ear, level, trying: false, told: None });
+        self.lines.push(Line { id, voice, ear, level, trying: false, check, told: None });
         // The new one has to be told where to send what it hears.
         self.session = None;
         Ok(())
@@ -307,6 +314,7 @@ impl Voices {
                         microphone.listen(listener());
                     }
                     microphone.set_volume(line.voice.volume);
+                    microphone.set_filter(line.voice.filter);
                     microphone.want(wanted);
                     let problem = microphone.status().problem.filter(|_| around.recording);
                     if problem != line.told {
@@ -348,6 +356,7 @@ impl Voices {
     pub fn hidden(&mut self) {
         for line in &mut self.lines {
             line.trying = false;
+            line.check.stop();
             line.peak();
         }
     }
@@ -394,10 +403,23 @@ impl Voices {
             volume: line.voice.volume,
             loudest: Voice::LOUDEST,
             level: &line.level,
+            gets_through: match &line.ear {
+                Ear::Microphone(microphone) => microphone.gets_through(),
+                Ear::Pc(_) => true,
+            },
+            filter: match line.ear {
+                Ear::Microphone(_) => Some(!line.voice.filter.is_off()),
+                Ear::Pc(_) => None,
+            },
         };
         let (source, mut remove) = (&mut line.voice.source, false);
-        let (change, open) = mixer::strip(ui, &strip, |ui| {
+        let (filter, check) = (&mut line.voice.filter, &mut line.check);
+        let (change, open) = mixer::strip(ui, &strip, |ui, menu| {
             ui.set_max_width(330.0);
+            if let (Menu::Filter, Ear::Microphone(microphone)) = (menu, &line.ear) {
+                filter_menu::show(ui, filter, check, microphone, &strip);
+                return;
+            }
             match source {
                 Source::Exhibit => {
                     note(
@@ -439,7 +461,10 @@ impl Voices {
             ui.separator();
             remove = ui.button("Remove").clicked();
         });
-        line.trying = open;
+        line.trying = open.is_some();
+        if open != Some(Menu::Filter) {
+            line.check.stop();
+        }
         match change {
             Some(mixer::Change::Switch) => line.voice.on = !on,
             Some(mixer::Change::Volume(volume)) => {

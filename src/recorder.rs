@@ -25,10 +25,11 @@ use crate::encoder::{Encoder, MediaFoundation, Packet};
 use crate::pc_sound::{self, Sounds};
 use crate::track::Mix;
 
-/// Sound reaches this app a little after it was heard, so the end of a clip waits for it.
-const SOUND_COMES_WITHIN: i64 = SECOND * 15 / 100;
+/// Sound reaches this app a little after it was heard, and the filter of a microphone needs another
+/// eighth of a second. A busy PC can take longer, so the end of a clip waits for it.
+const SOUND_COMES_WITHIN: i64 = SECOND * 4 / 10;
 /// A silent PC sends no sound at all. After this long, that is certain.
-const SILENT_AFTER: i64 = SECOND * 3 / 10;
+const SILENT_AFTER: i64 = SECOND * 4 / 10;
 /// A screen on which nothing moves sends no pictures, so the last one is used again this often.
 const REPEAT_AFTER: i64 = SECOND / 10;
 /// Sound is written in pieces of at least this many frames.
@@ -713,6 +714,7 @@ mod tests {
     use crate::audio::RATE;
     use crate::clips::Quality;
     use crate::encoder::tests::{picture, turn};
+    use crate::filter;
 
     use std::path::Path;
 
@@ -989,6 +991,43 @@ mod tests {
         assert!(at(300).abs() < 100 && at(1800).abs() < 100, "{} {}", at(300), at(1800));
         let begin = content.sound.chunks(2).skip(650 * 48).position(|s| s[0] > 1600).unwrap();
         assert!((650 * 48 + begin as i64 - 703 * 48).abs() < 5 * 48, "{begin}");
+    }
+
+    /// The filter needs some time to think, and nothing of that may be seen or heard.
+    #[test]
+    fn a_filtered_voice_is_whole_too() {
+        let _turn = turn();
+        let folder = Folder::new("filtered");
+        let clips =
+            Clips { subject: Subject::Viewer, folder: Some(folder.0.clone()), ..Clips::default() };
+        let mut recorder = Recorder::new(|| ());
+        recorder.start(&clips);
+        let (game, voice) = (recorder.viewer().unwrap(), recorder.voices().unwrap());
+        let start = clock::now();
+        let speaker = thread::spawn(move || {
+            let settings = filter::Settings { noise: filter::Noise::Keep, quietest: -40.0 };
+            let (mut filter, mut voice) = (filter::Filter::default(), voice.voice_listener(1));
+            for i in 0..260 {
+                let time = start + i * 10 * MS;
+                while clock::now() < time + 10 * MS {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Loud enough from 0.7 seconds on, also when the recording ends.
+                let sound = [if i < 70 { 0.001 } else { 0.1 }; 960];
+                filter.push(&settings, 1.0, time, &sound, |time, sound| voice(time, sound));
+            }
+        });
+        play(&game, start, 2200 * MS);
+        recorder.stop();
+        let content = saved(&mut recorder);
+        speaker.join().unwrap();
+        check_sync(&content);
+        let at = |ms: i64| i32::from(content.sound[(ms * 48 * 2) as usize]);
+        assert!(at(300).abs() < 20, "{}", at(300));
+        let end = content.length / MS;
+        for ms in [800, 1500, 2000, end - 30] {
+            assert!((3000..3500).contains(&at(ms)), "{} at {ms} of {end}", at(ms));
+        }
     }
 
     #[test]
