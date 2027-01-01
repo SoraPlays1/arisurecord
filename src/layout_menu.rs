@@ -55,7 +55,7 @@ pub fn panel(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Optio
 
 fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
     theme::heading(ui, "Camera");
-    if ui.selectable_label(layout.camera.is_none(), "None").clicked() {
+    if theme::option(ui, layout.camera.is_none(), "None").clicked() {
         layout.camera = None;
     }
     // A chosen camera stays in the list while it is unplugged or closed.
@@ -63,7 +63,7 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
     let cameras: Vec<CameraChoice> = choices.cameras.iter().chain(missing).cloned().collect();
     for camera in cameras {
         let chosen = layout.camera.as_ref() == Some(&camera);
-        if ui.selectable_label(chosen, camera.name()).clicked() && !chosen {
+        if theme::option(ui, chosen, camera.name()).clicked() && !chosen {
             layout.size = camera.usual_size();
             layout.camera = Some(camera);
             layout.dragged = None;
@@ -102,7 +102,7 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
             let openings = choices.picture.map_or(0, |picture| picture.openings.len());
             for i in 0..openings.saturating_sub(1) {
                 let name = format!("In the layout's window {}", i + 1);
-                if ui.selectable_label(in_opening == Some(i), name).clicked() {
+                if theme::option(ui, in_opening == Some(i), name).clicked() {
                     layout.use_opening(Opening::Number(i));
                 }
             }
@@ -119,7 +119,7 @@ fn camera(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) {
             }
             // In a layout's window the game already has its own place.
             if openings == 0 && layout.dragged.is_none() && layout.place != Place::Middle {
-                ui.checkbox(&mut layout.make_room, "Keep the camera off the game");
+                theme::tick(ui, &mut layout.make_room, "Keep the camera off the game");
             }
         });
     });
@@ -130,7 +130,7 @@ fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
     theme::heading(ui, "Stream layout");
     let mut picked = None;
     let mut request = None;
-    if ui.selectable_label(layout.picture.is_none(), "None").clicked() {
+    if theme::option(ui, layout.picture.is_none(), "None").clicked() {
         picked = Some(None);
     }
     for name in &choices.layouts {
@@ -138,7 +138,7 @@ fn pictures(ui: &mut egui::Ui, layout: &mut Layout, choices: &Choices) -> Option
         let delete = Request::DeleteLayout(name.clone());
         let deleted = line(ui, name, delete, |ui| {
             rest(ui, |ui| {
-                if ui.selectable_label(chosen, title(name)).clicked() && !chosen {
+                if theme::option(ui, chosen, title(name)).clicked() && !chosen {
                     picked = Some(Some(name.as_path()));
                 }
             });
@@ -304,7 +304,7 @@ fn sticker(
             }
         }
         rest(ui, |ui| {
-            ui.checkbox(&mut shown, title(&name));
+            theme::tick(ui, &mut shown, title(&name));
         });
     });
     match found {
@@ -327,7 +327,8 @@ pub fn choose(layout: &mut Layout, picture: Option<&Path>) {
 
 /// A small line of help, or of trouble.
 pub fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
-    let color = if warning { theme::WARNING } else { theme::FAINT };
+    let inks = theme::colors(ui.ctx()).on_card;
+    let color = if warning { inks.warning } else { inks.faint };
     ui.label(RichText::new(text).size(12.0).color(color));
 }
 

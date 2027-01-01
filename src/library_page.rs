@@ -461,9 +461,10 @@ impl LibraryPage {
 
     fn top(&mut self, ui: &mut egui::Ui, area: Rect, thumbnails: &mut Thumbnails, around: &Around) {
         let font = theme::story_font(ui.ctx(), 34.0);
+        let inks = theme::colors(ui.ctx()).on_floor;
         let left = area.left_center() + vec2(26.0, 0.0);
-        Suit::Heart.paint(ui.painter(), area.left_center() + vec2(10.0, 1.0), 16.0, theme::ROSE);
-        ui.painter().text(left, Align2::LEFT_CENTER, "Library", font, theme::MOONLIGHT);
+        Suit::Heart.paint(ui.painter(), area.left_center() + vec2(10.0, 1.0), 16.0, inks.red);
+        ui.painter().text(left, Align2::LEFT_CENTER, "Library", font, inks.text);
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close = Button::new("Close").min_size(vec2(70.0, 26.0));
@@ -506,7 +507,7 @@ impl LibraryPage {
 
     /// Asks whether the clips should really be deleted.
     fn ask(&mut self, ui: &mut egui::Ui, area: Rect) {
-        ui.painter().rect_filled(area, 6.0, theme::CARD);
+        ui.painter().rect_filled(area, 6.0, theme::colors(ui.ctx()).card);
         let mut answer = None;
         ui.scope_builder(UiBuilder::new().max_rect(area.shrink2(vec2(12.0, 0.0))), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -543,6 +544,7 @@ impl LibraryPage {
         let facts = thumbnails.facts(&clip.path);
         let known = facts.flatten();
         let mut open = None;
+        let colors = theme::colors(ui.ctx());
         let picture = paint_card(ui, card);
         let id = Id::unique("clip").with(&clip.path);
         let mouse = ui.interact(picture, id, Sense::click());
@@ -564,7 +566,7 @@ impl LibraryPage {
         let mut ticked = self.ticked.contains(&clip.path);
         let corner = Rect::from_min_size(picture.min + vec2(5.0, 5.0), vec2(24.0, 24.0));
         if known.is_some() {
-            ui.painter().rect_filled(corner, 5.0, theme::CARD.gamma_multiply(0.85));
+            ui.painter().rect_filled(corner, 5.0, colors.card.gamma_multiply(0.85));
             let tick =
                 ui.put(corner.translate(vec2(2.0, 0.0)), egui::Checkbox::new(&mut ticked, ""));
             if tick.on_hover_text("Tick several clips to put them together").changed() {
@@ -599,7 +601,7 @@ impl LibraryPage {
             }
             let kind = clip.path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
             let facts = format!("{} · {} · {kind}", day_text(clip.saved), size_text(clip.bytes));
-            let facts = RichText::new(facts).size(11.5).color(theme::FAINT);
+            let facts = RichText::new(facts).size(11.5).color(colors.on_card.faint);
             ui.add(Label::new(facts).truncate());
             ui.horizontal(|ui| {
                 if ui.add_enabled(known.is_some(), Button::new("Edit")).clicked() {
@@ -612,7 +614,7 @@ impl LibraryPage {
                 if ui.button("Folder").on_hover_text("Shows the file in its folder").clicked() {
                     files::show(&clip.path);
                 }
-                let bin = Button::new(theme::Icon::Bin.text(ui.ctx()).color(theme::QUEEN));
+                let bin = Button::new(theme::Icon::Bin.text(ui.ctx()).color(colors.on_button.red));
                 if ui.add(bin).on_hover_text("Delete").clicked() {
                     self.deleting = vec![clip.path.clone()];
                 }
@@ -646,7 +648,8 @@ impl LibraryPage {
             ui.add(Label::new(RichText::new(new_name(edit)).size(14.0)).truncate());
             let is_asked = self.throwing.as_ref() == Some(edit);
             let text = if is_asked { "Really throw it away?" } else { "Not saved yet" };
-            ui.label(RichText::new(text).size(11.5).color(theme::WARNING));
+            let warning = theme::colors(ui.ctx()).on_card.warning;
+            ui.label(RichText::new(text).size(11.5).color(warning));
             ui.horizontal(|ui| {
                 if is_asked {
                     // On the left, so that a double click on the first question does nothing bad.

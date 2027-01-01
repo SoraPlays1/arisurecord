@@ -10,6 +10,7 @@ pub mod clip_menu;
 pub mod clip_view;
 pub mod clips;
 pub mod clock;
+pub mod colors;
 pub mod devices;
 pub mod edit;
 pub mod editor;

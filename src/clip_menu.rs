@@ -37,7 +37,7 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     let mut picked = None;
     let mut line = |ui: &mut egui::Ui, chosen: bool, name: &str, subject: Subject| {
-        if ui.selectable_label(chosen, name).clicked() && !chosen {
+        if theme::option(ui, chosen, name).clicked() && !chosen {
             picked = Some(subject);
         }
     };

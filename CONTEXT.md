@@ -32,6 +32,10 @@ _Avoid_: Filter, shader, reshade
 A named set of Effect strengths that the user can pick in one click.
 _Avoid_: Preset, theme, profile
 
+**Theme**:
+The colors of the app's own windows, cards and menus: light, dark, or chosen by the user. It never changes the Exhibit or how a menu is arranged.
+_Avoid_: Look, skin, mode, style
+
 **Camera**:
 The picture of the player that is shown together with the Exhibit. It is either a webcam or a Model.
 _Avoid_: Facecam, overlay

@@ -484,7 +484,7 @@ impl Voices {
         let mut chosen = None;
         let has = |source: &Source| self.lines.iter().any(|line| line.voice.source == *source);
         let mut offer = |ui: &mut egui::Ui, name: &str, source: Source| {
-            if ui.selectable_label(false, name).clicked() {
+            if theme::option(ui, false, name).clicked() {
                 chosen = Some(source);
             }
         };

@@ -77,6 +77,7 @@ pub fn strip(
     menu: impl FnOnce(&mut egui::Ui),
 ) -> (Option<Change>, bool) {
     let mut change = None;
+    let colors = theme::colors(ui.ctx());
     let spacing = ui.spacing_mut();
     spacing.interact_size.y = 16.0;
     spacing.button_padding = vec2(4.0, 1.0);
@@ -88,8 +89,8 @@ pub fn strip(
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
                 match strip.problem {
-                    Some(problem) => ui.label(small(problem).color(theme::WARNING)),
-                    None => ui.label(small(strip.about).color(theme::FAINT)),
+                    Some(problem) => ui.label(small(problem).color(colors.on_card.warning)),
+                    None => ui.label(small(strip.about).color(colors.on_card.faint)),
                 }
             });
         });
@@ -98,12 +99,13 @@ pub fn strip(
     ui.spacing_mut().interact_size.y = 20.0;
     let open = ui.horizontal(|ui| {
         let size = vec2(28.0, 20.0);
-        let color = if strip.on { theme::INK } else { theme::FAINT };
+        let inks = colors.on_button;
+        let color = if strip.on { inks.text } else { inks.faint };
         let button = Button::new(strip.icon.text(ui.ctx()).color(color)).min_size(size);
         let button = ui.add(button).on_hover_text(strip.switch);
         if !strip.on {
             let cross = Rect::from_center_size(button.rect.center(), vec2(16.0, 13.0));
-            let line = Stroke::new(2.0, theme::QUEEN);
+            let line = Stroke::new(2.0, inks.red);
             ui.painter().line_segment([cross.left_bottom(), cross.right_top()], line);
         }
         if button.clicked() {
@@ -118,7 +120,7 @@ pub fn strip(
         // On the slider's own round handle.
         let ends = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
         let at = pos2(egui::lerp(ends, strip.volume / strip.loudest), slider.rect.center().y + 0.5);
-        Suit::Heart.paint(ui.painter(), at, 9.0, theme::QUEEN);
+        Suit::Heart.paint(ui.painter(), at, 9.0, inks.title);
         if slider.changed() {
             change = Some(Change::Volume(percent / 100.0));
         }
@@ -167,10 +169,10 @@ pub fn inputs<'a>(
     automatic: &str,
     sounds: impl Iterator<Item = &'a Sound>,
 ) {
-    ui.selectable_value(choice, SoundChoice::Auto, automatic);
+    theme::choose(ui, choice, SoundChoice::Auto, automatic);
     for input in sounds {
         let value = SoundChoice::Input { name: input.name.clone(), id: input.id.clone() };
-        ui.selectable_value(choice, value, &input.name);
+        theme::choose(ui, choice, value, &input.name);
     }
 }
 
@@ -178,6 +180,7 @@ pub fn inputs<'a>(
 fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter();
+    let colors = theme::colors(ui.ctx());
     let count = (area.width() / 13.0).floor().max(1.0);
     let marked = (1.0 - level.mark / QUIETEST) * count;
     for i in 0..count as i32 {
@@ -185,9 +188,9 @@ fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
         let decibels = QUIETEST * (1.0 - share);
         let lit = level.now > decibels || (marked > 0.0 && i == (marked.ceil() as i32 - 1));
         let color = match (lit, on) {
-            (false, _) => theme::EMPTY,
-            (true, false) => theme::WILTED,
-            (true, true) => theme::PETALS[LOUD.iter().filter(|&&loud| decibels >= loud).count()],
+            (false, _) => colors.empty,
+            (true, false) => colors.wilted,
+            (true, true) => colors.petals[LOUD.iter().filter(|&&loud| decibels >= loud).count()],
         };
         // Between two pixels, small hearts would look different from each other.
         let x = painter.round_to_pixel_center(area.left() + (share + 0.5 / count) * area.width());

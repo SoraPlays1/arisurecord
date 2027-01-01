@@ -91,6 +91,18 @@ You can change all of these. Click **Settings** on the Controls card, then **Key
 
 Two things always work: double-click the picture for full screen, and press Esc to go back.
 
+### Dark mode and your own colors
+
+Click **Settings** on the Controls card, then **Theme**.
+
+- **Light:** bright playing cards on a blue floor.
+- **Dark:** the same cards at night, which is easier on your eyes in a dark room.
+- **My own colors:** choose the color of the background, the cards, their borders, the titles, the text, the buttons and what is chosen. They start as the colors you had before. If some text would be hard to read on your colors, Arisurecord makes it lighter or darker by itself.
+
+To start over, click **From light** or **From dark**. If you change your mind before you close the settings, **Bring mine back** undoes that. Your own colors stay saved while you use another theme.
+
+A theme only changes Arisurecord itself. The picture of your game keeps its colors.
+
 ### Show a screen or a program instead of the card
 
 Open the list next to **Show** on the Picture card and choose a capture card, a whole screen or an open program. Your camera, layout, pictures and effects stay on top of whatever you choose.

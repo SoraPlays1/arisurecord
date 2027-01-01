@@ -1,4 +1,5 @@
-//! The settings: what kind of files clips become and where they go, the replay buffer, and the keys.
+//! The settings: what kind of files clips become and where they go, the replay buffer, the keys, and
+//! the colours.
 
 use eframe::egui::{
     self, Align, Button, Color32, Id, Key, Layout, Rect, RichText, Sense, UiBuilder, vec2,
@@ -6,13 +7,18 @@ use eframe::egui::{
 
 use crate::clip_menu::length_text;
 use crate::clips::{Clips, Quality, VideoType};
+use crate::colors::{Kind, Palette, Theme};
 use crate::hotkeys::Hotkeys;
 use crate::keys::{self, Action, Answer, Keys, Slot};
 use crate::layout_menu::note;
 use crate::theme::{self, Suit};
 
-const TABS: [(Suit, &str); 3] =
-    [(Suit::Heart, "Clips"), (Suit::Diamond, "Replay buffer"), (Suit::Spade, "Keys")];
+const TABS: [(Suit, &str); 4] = [
+    (Suit::Heart, "Clips"),
+    (Suit::Diamond, "Replay buffer"),
+    (Suit::Spade, "Keys"),
+    (Suit::Club, "Theme"),
+];
 /// How wide and high the card is if there is room.
 const SIZE: egui::Vec2 = vec2(640.0, 520.0);
 
@@ -24,6 +30,8 @@ pub struct SettingsPage {
     asking: Option<Slot>,
     /// What came of the last key they chose.
     told: Option<String>,
+    /// The person's own colours, before they started again with others.
+    replaced: Option<Palette>,
 }
 
 /// Something the page cannot do by itself.
@@ -58,17 +66,23 @@ impl SettingsPage {
         ctx: &egui::Context,
         clips: &mut Clips,
         keys: &mut Keys,
+        chosen: &mut Theme,
         around: &Around,
     ) -> Option<Request> {
         if !self.is_open {
             return None;
         }
+        // Esc or a click next to it closes only the menu that was opened last.
+        let has_menu = egui::Popup::is_any_open(ctx);
         if let Some(slot) = self.asking
             && let Some(answer) = keys::ask(ctx)
         {
             self.asking = None;
             self.told = answered(keys, slot, answer);
-        } else if !self.is_asking() && ctx.input(|input| input.key_pressed(Key::Escape)) {
+        } else if !self.is_asking()
+            && !has_menu
+            && ctx.input(|input| input.key_pressed(Key::Escape))
+        {
             self.toggle();
             return None;
         }
@@ -80,14 +94,15 @@ impl SettingsPage {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let around_card = ui.allocate_rect(window, Sense::click_and_drag());
-                ui.painter().rect_filled(window, 0.0, theme::NIGHT.gamma_multiply(0.75));
+                ui.painter().rect_filled(window, 0.0, theme::colors(ctx).shade);
                 let size = SIZE.min(window.size() - vec2(24.0, 24.0));
                 let card = Rect::from_center_size(window.center(), size);
                 let clicked = around_card.clicked()
+                    && !has_menu
                     && around_card.interact_pointer_pos().is_some_and(|at| !card.contains(at));
                 let mut tab = self.tab;
                 theme::stack(ui, card, &TABS, &mut tab, |ui, tab| {
-                    request = self.contents(ui, tab, clips, keys, around);
+                    request = self.contents(ui, tab, clips, keys, chosen, around);
                 });
                 if tab != self.tab {
                     (self.tab, self.asking, self.told) = (tab, None, None);
@@ -105,6 +120,7 @@ impl SettingsPage {
         tab: usize,
         clips: &mut Clips,
         keys: &mut Keys,
+        chosen: &mut Theme,
         around: &Around,
     ) -> Option<Request> {
         let area = ui.max_rect().with_max_y(ui.max_rect().bottom() - 12.0);
@@ -132,8 +148,12 @@ impl SettingsPage {
                 .show(ui, |ui| match tab {
                     0 => clips_tab(ui, clips, around),
                     1 => replay_tab(ui, clips, keys, around),
-                    _ => {
+                    2 => {
                         self.keys_tab(ui, keys, around.hotkeys);
+                        None
+                    }
+                    _ => {
+                        theme_tab(ui, chosen, &mut self.replaced);
                         None
                     }
                 })
@@ -185,10 +205,11 @@ impl SettingsPage {
             None => "None".into(),
         };
         let mut text = RichText::new(text);
+        let inks = theme::colors(ui.ctx()).on_button;
         if keys.get(slot).is_none() && !asked {
-            text = text.color(theme::FAINT);
+            text = text.color(inks.faint);
         } else if taken {
-            text = text.color(theme::WARNING);
+            text = text.color(inks.warning);
         }
         let mut button = Button::new(text).min_size(vec2(width, 24.0));
         if asked {
@@ -238,7 +259,7 @@ fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Re
         theme::heading(ui, "Video type");
         ui.horizontal(|ui| {
             for video_type in VideoType::ALL {
-                ui.selectable_value(&mut clips.video_type, video_type, video_type.name());
+                theme::choose(ui, &mut clips.video_type, video_type, video_type.name());
             }
         });
         note(ui, clips.video_type.about(), false);
@@ -246,7 +267,7 @@ fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Re
         theme::heading(ui, "Quality");
         ui.horizontal(|ui| {
             for quality in Quality::ALL {
-                ui.selectable_value(&mut clips.quality, quality, quality.name());
+                theme::choose(ui, &mut clips.quality, quality, quality.name());
             }
         });
         let a_minute = f64::from(clips.style().bitrate(around.size)) * 60.0 / 8.0;
@@ -255,7 +276,7 @@ fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Re
         theme::heading(ui, "Pictures per second");
         ui.horizontal(|ui| {
             for fps in Clips::SPEEDS {
-                ui.selectable_value(&mut clips.fps, fps, fps.to_string());
+                theme::choose(ui, &mut clips.fps, fps, fps.to_string());
             }
         });
         let help = match clips.fps {
@@ -281,7 +302,7 @@ fn replay_tab(
 ) -> Option<Request> {
     ui.add_space(4.0);
     theme::heading(ui, "Replay buffer");
-    ui.checkbox(&mut clips.keep, "Always keep the last moments ready");
+    theme::tick(ui, &mut clips.keep, "Always keep the last moments ready");
     let help = "It records quietly all the time, but saves nothing until you say so. When \
                 something great has happened, save the replay.";
     note(ui, help, false);
@@ -290,7 +311,7 @@ fn replay_tab(
     ui.horizontal_wrapped(|ui| {
         for seconds in Clips::LENGTHS {
             let text = if seconds == 60 { "1 minute".into() } else { length_text(seconds) };
-            ui.selectable_value(&mut clips.seconds, seconds, text);
+            theme::choose(ui, &mut clips.seconds, seconds, text);
         }
     });
     let memory = size_text(clips.memory(around.size));
@@ -316,6 +337,63 @@ fn replay_tab(
     };
     folder(ui, &path, &mut clips.replay_folder, "Put them with the other clips")
         .map(|show| if show { Request::ShowReplayFolder } else { Request::ChooseReplayFolder })
+}
+
+/// Light, dark, or the person's own colours.
+fn theme_tab(ui: &mut egui::Ui, chosen: &mut Theme, replaced: &mut Option<Palette>) {
+    ui.add_space(4.0);
+    theme::heading(ui, "Theme");
+    ui.horizontal(|ui| {
+        for (kind, name) in
+            [(Kind::Light, "Light"), (Kind::Dark, "Dark"), (Kind::Own, "My own colors")]
+        {
+            if theme::option(ui, chosen.kind == kind, name).clicked() {
+                chosen.choose(kind);
+            }
+        }
+    });
+    let about = match chosen.kind {
+        Kind::Light => "Bright playing cards, and buttons like Alice's dress.",
+        Kind::Dark => "The same cards at night. They are easier on your eyes in a dark room.",
+        Kind::Own => {
+            "Click a color to change it. If some text would be hard to read, it gets lighter or \
+             darker by itself."
+        }
+    };
+    note(ui, about, false);
+    if chosen.kind != Kind::Own {
+        return;
+    }
+    let own = chosen.own.get_or_insert_default();
+
+    theme::heading(ui, "Colors");
+    egui::Grid::new("colors").num_columns(3).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+        ui.spacing_mut().interact_size.x = 64.0;
+        for (name, about, color) in own.parts() {
+            ui.label(name);
+            theme::color_button(ui, color);
+            note(ui, about, false);
+            ui.end_row();
+        }
+    });
+
+    theme::heading(ui, "Start over");
+    ui.horizontal_wrapped(|ui| {
+        for (name, palette) in [("From light", Palette::LIGHT), ("From dark", Palette::DARK)] {
+            if ui.add_enabled(*own != palette, Button::new(name)).clicked() {
+                // Somebody may have taken a long time to choose the ones that go now.
+                if ![Palette::LIGHT, Palette::DARK].contains(own) {
+                    *replaced = Some(*own);
+                }
+                *own = palette;
+            }
+        }
+        if let Some(mine) = replaced.filter(|mine| mine != own)
+            && ui.button("Bring mine back").clicked()
+        {
+            *own = mine;
+        }
+    });
 }
 
 /// A folder with buttons. Returns true if it should be opened, and false if another should be chosen.
@@ -360,20 +438,22 @@ mod tests {
 
     struct Found {
         clips: Vec<Clips>,
+        themes: Vec<Theme>,
         requests: Vec<Request>,
         asked: Vec<Slot>,
         closed: bool,
     }
 
     /// Clicks everywhere on one of the tabs, one spot at a time.
-    fn click_everywhere(tab: usize, start: &Clips, recording: bool) -> Found {
+    fn click_everywhere(tab: usize, start: &Clips, theme: Theme, recording: bool) -> Found {
         let hotkeys = Hotkeys::start(|| ());
-        let mut found = Found { clips: vec![], requests: vec![], asked: vec![], closed: false };
+        let (clips, themes, requests, asked) = (vec![], vec![], vec![], vec![]);
+        let mut found = Found { clips, themes, requests, asked, closed: false };
         let ctx = egui::Context::default();
         let mut time = 0.0;
         for y in (30..530).step_by(9) {
             for x in (30..650).step_by(24) {
-                let (mut clips, mut keys) = (start.clone(), Keys::default());
+                let (mut clips, mut keys, mut chosen) = (start.clone(), Keys::default(), theme);
                 let mut page = SettingsPage { is_open: true, tab, ..Default::default() };
                 let mut request = None;
                 let mut frame = |events| {
@@ -388,7 +468,7 @@ mod tests {
                     };
                     let around = Around { hotkeys: &hotkeys, size: (1920, 1080), recording };
                     ctx.run_ui(input, |ui| {
-                        let new = page.show(ui.ctx(), &mut clips, &mut keys, &around);
+                        let new = page.show(ui.ctx(), &mut clips, &mut keys, &mut chosen, &around);
                         request = new.or(request);
                     })
                     .textures_delta
@@ -406,6 +486,10 @@ mod tests {
                 if clips != *start && !found.clips.contains(&clips) {
                     found.clips.push(clips);
                 }
+                if chosen != theme && !found.themes.contains(&chosen) {
+                    found.themes.push(chosen);
+                }
+                egui::Popup::close_all(&ctx);
                 found.requests.extend(request.filter(|r| !found.requests.contains(r)));
                 found.asked.extend(page.asking.filter(|slot| !found.asked.contains(slot)));
                 found.closed |= !page.is_open;
@@ -419,7 +503,7 @@ mod tests {
         let own = Some("D:\\Clips".into());
         let start =
             Clips { folder: own.clone(), replay_folder: own, keep: true, ..Clips::default() };
-        let found = click_everywhere(0, &start, false);
+        let found = click_everywhere(0, &start, Theme::default(), false);
         let any = |found: &Found, test: &dyn Fn(&Clips) -> bool| found.clips.iter().any(test);
         for video_type in [VideoType::Mkv, VideoType::Mov] {
             assert!(any(&found, &|clips| clips.video_type == video_type));
@@ -433,10 +517,10 @@ mod tests {
         assert!(found.closed);
 
         // Halfway through a recording only the folder for the next one can change.
-        let found = click_everywhere(0, &start, true);
+        let found = click_everywhere(0, &start, Theme::default(), true);
         assert!(found.clips.iter().all(|clips| clips.folder.is_none()));
 
-        let found = click_everywhere(1, &start, true);
+        let found = click_everywhere(1, &start, Theme::default(), true);
         assert!(any(&found, &|clips| !clips.keep));
         for seconds in [15, 60, 120, 300] {
             assert!(any(&found, &|clips| clips.seconds == seconds), "{seconds}");
@@ -445,10 +529,32 @@ mod tests {
         assert_eq!(found.requests, [Request::ChooseReplayFolder, Request::ShowReplayFolder]);
 
         // The rest of the keys can be reached by scrolling.
-        let found = click_everywhere(2, &start, false);
+        let found = click_everywhere(2, &start, Theme::default(), false);
         for action in Action::EVERYWHERE {
             assert!(found.asked.contains(&Slot::here(action)), "{action:?}");
             assert_eq!(found.asked.contains(&Slot::anywhere(action)), action.works_anywhere());
+        }
+    }
+
+    #[test]
+    fn a_theme_can_be_chosen() {
+        let light = Theme::default();
+        let (dark, own) = {
+            let (mut dark, mut own) = (light, light);
+            dark.choose(Kind::Dark);
+            own.choose(Kind::Own);
+            (dark, own)
+        };
+        let themes = click_everywhere(3, &Clips::default(), light, false).themes;
+        assert_eq!(themes, [dark, own]);
+
+        // From there the way back is as short, and everything can start again with the dark ones.
+        let from_dark = Theme { own: Some(Palette::DARK), ..own };
+        let themes = click_everywhere(3, &Clips::default(), own, false).themes;
+        for theme in
+            [Theme { kind: Kind::Light, ..own }, Theme { kind: Kind::Dark, ..own }, from_dark]
+        {
+            assert!(themes.contains(&theme), "{theme:?}");
         }
     }
 

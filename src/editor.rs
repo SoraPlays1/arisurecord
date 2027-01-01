@@ -346,7 +346,13 @@ impl Editor {
         };
         let middle = area.shrink2(vec2(230.0, 0.0));
         let painter = ui.painter().with_clip_rect(middle);
-        painter.text(middle.center(), Align2::CENTER_CENTER, name, font, theme::MOONLIGHT);
+        painter.text(
+            middle.center(),
+            Align2::CENTER_CENTER,
+            name,
+            font,
+            theme::colors(ui.ctx()).on_floor.text,
+        );
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let back = Button::new((Icon::Back.text(ui.ctx()), "Library"));
@@ -369,12 +375,13 @@ impl Editor {
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match around.saving {
                 Some(done) => {
+                    let colors = theme::colors(ui.ctx());
                     if ui.button("Cancel").clicked() {
                         request = Some(Request::CancelSaving);
                     }
-                    ui.add(egui::ProgressBar::new(done).desired_width(90.0).fill(theme::CHOSEN));
+                    ui.add(egui::ProgressBar::new(done).desired_width(90.0).fill(colors.chosen));
                     let percent = format!("Saving… {:.0} %", done * 100.0);
-                    ui.label(RichText::new(percent).color(theme::MOONLIGHT));
+                    ui.label(RichText::new(percent).color(colors.on_floor.text));
                 }
                 None => {
                     let save = red("Save as new clip").min_size(vec2(130.0, 26.0));
@@ -393,7 +400,8 @@ impl Editor {
         let (width, height) = self.edit.size();
         let picture = fit(vec2(width as f32, height as f32), area);
         ui.painter().rect_filled(picture, 0.0, Color32::BLACK);
-        ui.painter().rect_stroke(picture, 0.0, Stroke::new(1.0, theme::GOLD), StrokeKind::Outside);
+        let border = Stroke::new(1.0, theme::colors(ui.ctx()).border);
+        ui.painter().rect_stroke(picture, 0.0, border, StrokeKind::Outside);
         let painter = ui.painter().with_clip_rect(picture);
         let time = self.player.time();
         let message = if self.edit.pieces.is_empty() {
@@ -560,15 +568,15 @@ impl Editor {
                     What::Text { text, size, color, story, .. } => {
                         let edit = egui::TextEdit::multiline(text).desired_rows(2);
                         ui.add(edit.desired_width(f32::INFINITY));
-                        ui.checkbox(story, "Storybook letters");
+                        theme::tick(ui, story, "Storybook letters");
                         theme::heading(ui, "Size");
                         share(ui, size, 0.03..=0.5);
-                        theme::heading(ui, "Colour");
+                        theme::heading(ui, "Color");
                         ui.horizontal(|ui| {
                             for choice in COLORS {
                                 swatch(ui, color, choice);
                             }
-                            ui.color_edit_button_srgb(color).on_hover_text("Any colour");
+                            theme::color_button(ui, color).on_hover_text("Any color");
                         });
                     }
                     What::Picture { file, size, .. } => {
@@ -600,6 +608,7 @@ impl Editor {
         let mut request = None;
         let ctx = ui.ctx().clone();
         let keys = around.keys;
+        let inks = theme::colors(&ctx).on_floor;
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let playing = self.player.is_playing();
@@ -612,7 +621,7 @@ impl Editor {
                 }
                 let time = moment(self.player.time());
                 let text = format!("{time} / {}", moment(self.edit.length()));
-                let text = RichText::new(text).color(theme::MOONLIGHT).size(14.0);
+                let text = RichText::new(text).color(inks.text).size(14.0);
                 ui.add_sized(vec2(112.0, 20.0), egui::Label::new(text));
                 let split = ui.button("Split");
                 let help = "Cuts the clip in two at this moment";
@@ -642,7 +651,7 @@ impl Editor {
                 let zoom = egui::Slider::new(&mut self.zoom, 1.0..=closest.max(1.01));
                 let zoom = zoom.logarithmic(true).show_value(false);
                 ui.add(zoom).on_hover_text("How close the timeline is (Ctrl and mouse wheel)");
-                ui.label(RichText::new("Zoom").color(theme::MOONLIGHT));
+                ui.label(RichText::new("Zoom").color(inks.text));
                 if area.width() < 860.0 {
                     // The same is in the controls of the viewer.
                     return;
@@ -652,9 +661,9 @@ impl Editor {
                 ui.add_enabled(!*around.muted, volume);
                 let mut speaker = Icon::Speaker.text(&ctx).size(15.0);
                 if *around.muted {
-                    speaker = speaker.strikethrough().color(theme::ROSE);
+                    speaker = speaker.strikethrough().color(inks.red);
                 } else {
-                    speaker = speaker.color(theme::MOONLIGHT);
+                    speaker = speaker.color(inks.text);
                 }
                 let speaker = ui.add(Button::new(speaker).frame(false));
                 if speaker.on_hover_text(keys.with_hint("Mute", Action::Mute)).clicked() {
@@ -679,8 +688,11 @@ impl Editor {
                     if !ui.is_rect_visible(row) {
                         continue;
                     }
+                    let colors = theme::colors(ui.ctx());
+                    let mut inks = colors.on_card;
                     if response.hovered() {
-                        ui.painter().rect_filled(row, 4.0, theme::DRESS);
+                        ui.painter().rect_filled(row, 4.0, colors.button);
+                        inks = colors.on_button;
                     }
                     let facts = around.thumbnails.facts(&clip.path).flatten();
                     let small = Rect::from_min_size(row.min + vec2(3.0, 2.0), vec2(64.0, 36.0));
@@ -700,11 +712,11 @@ impl Editor {
                         Align2::LEFT_TOP,
                         name,
                         font(13.0),
-                        theme::INK,
+                        inks.text,
                     );
                     let under = text.left_bottom() - vec2(0.0, 4.0);
                     let length = moment(facts.length);
-                    painter.text(under, Align2::LEFT_BOTTOM, length, font(12.0), theme::FAINT);
+                    painter.text(under, Align2::LEFT_BOTTOM, length, font(12.0), inks.faint);
                     if response.clicked()
                         && let Some(size) = facts.size
                     {
@@ -731,8 +743,9 @@ impl Editor {
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui, area: Rect, row: f32, thumbnails: &mut Thumbnails) {
-        ui.painter().rect_filled(area, 8.0, theme::NIGHT);
-        ui.painter().rect_stroke(area, 8.0, Stroke::new(1.0, theme::GOLD), StrokeKind::Inside);
+        let colors = theme::colors(ui.ctx());
+        ui.painter().rect_filled(area, 8.0, colors.night);
+        ui.painter().rect_stroke(area, 8.0, Stroke::new(1.0, colors.border), StrokeKind::Inside);
         let inside = area.shrink2(vec2(2.0, 4.0));
         let pointer = ui.ctx().pointer_latest_pos().filter(|at| inside.contains(*at));
         let (closer, wheel) = ui.input(|input| (input.zoom_delta(), input.smooth_scroll_delta()));
@@ -843,7 +856,7 @@ impl Editor {
                     egui::Order::Tooltip,
                     Id::unique("held piece"),
                 ));
-                front.rect_filled(held, 5.0, theme::CHOSEN.gamma_multiply(0.7));
+                front.rect_filled(held, 5.0, theme::BLUE.gamma_multiply(0.7));
                 name(&front, held, &title(&piece.file));
                 if to != i {
                     let at = if to < i { to_rect(to).0 } else { to_rect(to).1 };
@@ -896,9 +909,9 @@ impl Editor {
             let part = Part::Extra(i);
             let (body, ends) = handles(ui, rect, id.with(("extra", i)));
             let color = match extra.what {
-                What::Text { .. } => theme::PETALS[0],
+                What::Text { .. } => theme::PINK,
                 What::Picture { .. } => theme::GOLD,
-                What::Sound { .. } => theme::CHOSEN,
+                What::Sound { .. } => theme::BLUE,
             };
             ui.painter().rect_filled(rect, 4.0, color.gamma_multiply(0.85));
             border(ui.painter(), rect, self.selected == Some(part), body.hovered());
@@ -945,8 +958,9 @@ impl Editor {
         if !self.edit.pieces.is_empty() {
             let at = x(self.player.time());
             let painter = ui.painter();
-            painter.vline(at, (top - 6.0)..=whole.bottom(), Stroke::new(2.0, theme::ROSE));
-            Suit::Heart.paint(painter, pos2(at, top - 8.0), 13.0, theme::ROSE);
+            let red = theme::colors(ui.ctx()).on_floor.red;
+            painter.vline(at, (top - 6.0)..=whole.bottom(), Stroke::new(2.0, red));
+            Suit::Heart.paint(painter, pos2(at, top - 8.0), 13.0, red);
         }
     }
 }
@@ -1073,7 +1087,7 @@ fn paint_ruler(painter: &Painter, ruler: Rect, left: f32, scale: f32, length: i6
     while time <= length {
         let x = left + time as f32 / SECOND as f32 * scale;
         if seen.x_range().expand(50.0).contains(x) {
-            let color = theme::MOONLIGHT.gamma_multiply(0.8);
+            let color = theme::colors(painter.ctx()).on_floor.text.gamma_multiply(0.8);
             painter.vline(x, (ruler.bottom() - 6.0)..=ruler.bottom(), Stroke::new(1.0, color));
             let text = if step % SECOND == 0 { short(time) } else { moment(time) };
             let font = FontId::proportional(11.0);
@@ -1108,7 +1122,8 @@ fn share(ui: &mut egui::Ui, size: &mut f32, sizes: std::ops::RangeInclusive<f32>
 fn swatch(ui: &mut egui::Ui, color: &mut [u8; 3], choice: [u8; 3]) {
     let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
     let [r, g, b] = choice;
-    let border = if *color == choice { (2.5, theme::QUEEN) } else { (1.0, theme::GOLD) };
+    let colors = theme::colors(ui.ctx());
+    let border = if *color == choice { (2.5, colors.on_card.red) } else { (1.0, colors.border) };
     ui.painter().circle(rect.center(), 9.0, Color32::from_rgb(r, g, b), Stroke::from(border));
     if response.clicked() {
         *color = choice;

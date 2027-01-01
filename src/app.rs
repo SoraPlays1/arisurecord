@@ -20,6 +20,7 @@ use crate::clip_menu::{self, clock_text};
 use crate::clip_view::ClipView;
 use crate::clips::{self, Clips};
 use crate::clock::{self, Pace};
+use crate::colors::Theme;
 use crate::devices::{Card, SavedCard, SoundChoice};
 use crate::edit::Edit;
 use crate::effects::{Amounts, Effects, LOOKS};
@@ -85,6 +86,7 @@ struct Settings {
     layout: Layout,
     clips: Clips,
     keys: Keys,
+    theme: Theme,
     voices: Vec<Voice>,
     /// Edited clips that were never saved.
     unfinished: Vec<Edit>,
@@ -126,6 +128,7 @@ impl Default for Settings {
             layout: Layout::default(),
             clips: Clips::default(),
             keys: Keys::default(),
+            theme: Theme::default(),
             voices: Voice::usual(),
             unfinished: Vec::new(),
             microphone: microphone::Settings::default(),
@@ -215,12 +218,13 @@ impl App {
         exe: PathBuf,
         restart: Arc<AtomicBool>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        theme::apply(&cc.egui_ctx, handle(cc));
+        theme::apply(&cc.egui_ctx);
         let gpu = cc.wgpu_render_state.as_ref().ok_or("This PC has no DirectX 12 graphics")?;
 
         let settings: Settings =
             cc.storage.and_then(|s| eframe::get_value(s, SETTINGS)).unwrap_or_default();
         let settings = settings.loaded();
+        theme::paint(&cc.egui_ctx, handle(cc), &settings.theme.palette());
 
         let window = cc.storage.and_then(usable_window);
         if window.is_none() {
@@ -572,7 +576,8 @@ impl App {
             false => ("Capture card: off", "Shows the card here and plays its sound"),
         };
         row(ui, &[(Action::Card, state, shows_card, help)]);
-        let settings = (Action::Settings, "Settings", false, "Video type, folders and keys");
+        let settings =
+            (Action::Settings, "Settings", false, "Video type, folders, keys and colors");
         let library = (Action::Library, "Library", false, "Watch and edit your clips");
         let full = (Action::FullScreen, "Full screen", false, "The same as a double-click");
         row(ui, &[library, settings, full]);
@@ -586,13 +591,14 @@ impl App {
         let write = |at, align, text: String, color| {
             painter.text(at, align, text, FontId::proportional(11.0), color)
         };
+        let inks = theme::colors(ui.ctx()).on_floor;
         let version = format!("Arisurecord {}", env!("CARGO_PKG_VERSION"));
-        write(area.left_center(), Align2::LEFT_CENTER, version, theme::MOONLIGHT);
+        write(area.left_center(), Align2::LEFT_CENTER, version, inks.text);
         let mode = status.mode.map_or("No picture".into(), |mode| mode.label());
-        let end = write(area.right_center(), Align2::RIGHT_CENTER, mode, theme::MOONLIGHT).left();
+        let end = write(area.right_center(), Align2::RIGHT_CENTER, mode, inks.text).left();
         let (time, color) = match self.recorder.recording() {
-            Some(length) => (length, theme::ROSE),
-            None => (Duration::ZERO, theme::MOONLIGHT),
+            Some(length) => (length, inks.red),
+            None => (Duration::ZERO, inks.text),
         };
         let at = pos2(end - 20.0, area.center().y);
         let text = format!("REC  {}", clock_text(time));
@@ -673,7 +679,7 @@ impl App {
         menu(ui, "show", width, &name, |ui| {
             ui.set_max_width(330.0);
             let is_nothing = exhibit == Exhibit::Nothing;
-            if ui.selectable_label(is_nothing, "Nothing").clicked() && !is_nothing {
+            if theme::option(ui, is_nothing, "Nothing").clicked() && !is_nothing {
                 chosen = Some(Exhibit::Nothing);
             }
             theme::heading(ui, "Capture card");
@@ -683,7 +689,7 @@ impl App {
             let of_card = exhibit == Exhibit::Card;
             for card in &status.cards {
                 let is_shown = of_card && status.card.as_ref().is_some_and(|c| c.link == card.link);
-                if ui.selectable_label(is_shown, &card.name).clicked() && !is_shown {
+                if theme::option(ui, is_shown, &card.name).clicked() && !is_shown {
                     // One device cannot be the game and the camera at once.
                     let camera = &mut self.settings.layout.camera;
                     camera.take_if(|camera| camera.is(card));
@@ -723,14 +729,14 @@ impl App {
         let mut chosen = None;
         menu(ui, "also show", width, &name, |ui| {
             ui.set_max_width(330.0);
-            if ui.selectable_label(shown.is_none(), "Nothing").clicked() {
+            if theme::option(ui, shown.is_none(), "Nothing").clicked() {
                 chosen = Some(None);
             }
             // What the first picture shows already is not offered.
             let first = (&self.settings.exhibit, status.captured.as_ref());
             if *first.0 != Exhibit::Card {
                 theme::heading(ui, "Capture card");
-                if ui.selectable_label(shown == Some(Exhibit::Card), card).clicked() {
+                if theme::option(ui, shown == Some(Exhibit::Card), card).clicked() {
                     chosen = Some(Some(Exhibit::Card));
                 }
             }
@@ -890,12 +896,12 @@ impl App {
         let name = status.mode.map_or("No picture".into(), |m| m.label());
         menu(ui, "mode", width, &name, |ui| {
             let automatic = self.settings.mode.is_none();
-            if ui.selectable_label(automatic, "Automatic (best at 60 fps)").clicked() {
+            if theme::option(ui, automatic, "Automatic (best at 60 fps)").clicked() {
                 self.choose_mode(None);
             }
             for mode in menu_modes(&status.modes) {
                 let chosen = !automatic && status.mode == Some(mode);
-                if ui.selectable_label(chosen, mode.label()).clicked() {
+                if theme::option(ui, chosen, mode.label()).clicked() {
                     self.choose_mode(Some(mode));
                 }
             }
@@ -1016,8 +1022,13 @@ impl App {
             size: screen.unwrap_or_else(|| ClipView::size_for(game)),
             recording: self.recorder.recording().is_some(),
         };
-        let Settings { clips, keys, .. } = &mut self.settings;
-        let request = self.settings_page.show(ctx, clips, keys, &around);
+        let Settings { clips, keys, theme, .. } = &mut self.settings;
+        let before = *theme;
+        let request = self.settings_page.show(ctx, clips, keys, theme, &around);
+        if *theme != before {
+            theme::paint(ctx, self.handle, &theme.palette());
+            ctx.request_repaint();
+        }
         let choose = |start, title, place: usize| {
             let (chosen, ctx) = (self.chosen_folders[place].clone(), ctx.clone());
             files::choose_folder(self.handle, start, title, move |folder| {
@@ -1204,10 +1215,11 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let red = theme::colors(ctx).on_card.red;
                         let (heart, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                        Suit::Heart.paint(ui.painter(), heart.center(), 13.0, theme::QUEEN);
+                        Suit::Heart.paint(ui.painter(), heart.center(), 13.0, red);
                         let time = egui::RichText::new(clock_text(length)).size(15.0);
-                        ui.label(time.color(theme::QUEEN));
+                        ui.label(time.color(red));
                         if self.voices.has_microphone() {
                             ui.label(Icon::Microphone.text(ctx));
                         }
@@ -1447,7 +1459,7 @@ impl eframe::App for App {
             pos2(area.left(), area.bottom() - CONTROLS_HEIGHT * shown),
             vec2(area.width(), CONTROLS_HEIGHT),
         );
-        ui.painter().rect_filled(area, 0.0, theme::NIGHT);
+        ui.painter().rect_filled(area, 0.0, theme::colors(&ctx).night);
         ui.painter().rect_filled(stage, 0.0, Color32::BLACK);
         let mouse = ui.interact(area, Id::unique("picture"), Sense::click_and_drag());
         if mouse.double_clicked() {
@@ -1782,7 +1794,7 @@ fn other_exhibits(
             return false;
         }
         let is_shown = shown.as_ref().is_some_and(|shown| is(shown, &this));
-        if ui.selectable_label(is_shown, name).clicked() && !is_shown {
+        if theme::option(ui, is_shown, name).clicked() && !is_shown {
             chosen = Some(this);
         }
         true
@@ -1832,12 +1844,12 @@ fn look_around() -> clip_menu::Choices {
 /// The ready-made looks, and a slider for each effect.
 fn effects_panel(ui: &mut egui::Ui, effects: &mut Effects) {
     ui.horizontal(|ui| {
-        if ui.selectable_label(!effects.on, "Off").clicked() {
+        if theme::option(ui, !effects.on, "Off").clicked() {
             effects.on = false;
         }
         for (name, amounts) in LOOKS {
             let chosen = effects.on && effects.amounts == amounts;
-            if ui.selectable_label(chosen, name).clicked() {
+            if theme::option(ui, chosen, name).clicked() {
                 *effects = Effects { on: true, amounts };
             }
         }
