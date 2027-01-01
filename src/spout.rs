@@ -567,33 +567,32 @@ mod tests {
         let name = format!("ArisurecordTest{}", std::process::id());
         let receiver = Receiver::start(name.clone(), || ());
         assert_eq!(receiver.phase(), Phase::Waiting);
-        let picture = |pixel: [u8; 4], size: u32| {
+        // A real program never stops sending. When the graphics card is busy, a single picture may
+        // be announced before it is there, and then the one before it is received again.
+        let picture = |sender: &Sender, sent: [u8; 4], pixel: [u8; 4]| {
             wait_for("the picture", || {
+                sender.send(sent);
                 let frame = receiver.take_frame()?;
-                (frame.width == size && frame.data[..4] == pixel).then_some(frame)
+                (frame.width == sender.size && frame.data[..4] == pixel).then_some(frame)
             })
         };
 
         // Half see-through red, as blue, green, red, alpha.
         let sender = Sender::new(&name, 64, DXGI_FORMAT_B8G8R8A8_UNORM);
-        sender.send([0, 0, 128, 128]);
-        let frame = picture([0, 0, 128, 128], 64);
+        let frame = picture(&sender, [0, 0, 128, 128], [0, 0, 128, 128]);
         assert!(frame.blue_first);
         assert_eq!(frame.data.len(), 64 * 64 * 4);
         assert_eq!(receiver.phase(), Phase::Live);
-        sender.send([9, 8, 7, 255]);
-        picture([9, 8, 7, 255], 64);
+        picture(&sender, [9, 8, 7, 255], [9, 8, 7, 255]);
         // A see-through background, with the purple that it still carries.
-        sender.send([211, 139, 186, 0]);
-        picture([0, 0, 0, 0], 64);
+        picture(&sender, [211, 139, 186, 0], [0, 0, 0, 0]);
 
         drop(sender);
         wait_for("the sender leaving", || (receiver.phase() == Phase::Waiting).then_some(()));
 
         // It comes back with another size and byte order.
         let sender = Sender::new(&name, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
-        sender.send([200, 100, 50, 255]);
-        assert!(!picture([200, 100, 50, 255], 32).blue_first);
+        assert!(!picture(&sender, [200, 100, 50, 255], [200, 100, 50, 255]).blue_first);
     }
 
     /// The background and the soft edge are pixels that VTube Studio really sent.

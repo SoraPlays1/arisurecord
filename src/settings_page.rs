@@ -1,24 +1,31 @@
-//! The settings: what kind of files clips become and where they go, the replay buffer, the keys, and
-//! the colours.
+//! The settings: what clips show, what kind of files they become and where they go, the replay
+//! buffer, the magic words, the keys, and the colours.
 
 use eframe::egui::{
-    self, Align, Button, Color32, Id, Key, Layout, Rect, RichText, Sense, UiBuilder, vec2,
+    self, Align, Button, Color32, Id, Key, Layout, Rect, RichText, Sense, TextEdit, UiBuilder, vec2,
 };
 
-use crate::clip_menu::length_text;
+use crate::clip_menu::{self, length_text};
 use crate::clips::{Clips, Quality, VideoType};
 use crate::colors::{Kind, Palette, Theme};
 use crate::hotkeys::Hotkeys;
 use crate::keys::{self, Action, Answer, Keys, Slot};
 use crate::layout_menu::note;
+use crate::magic_words::{self, Deed, Listening, Trial};
+use crate::microphone;
+use crate::mixer;
+use crate::speech::{self, Care, spoken};
 use crate::theme::{self, Suit};
 
-const TABS: [(Suit, &str); 4] = [
+const TABS: [(Suit, &str); 5] = [
     (Suit::Heart, "Clips"),
-    (Suit::Diamond, "Replay buffer"),
+    (Suit::Diamond, "Replay"),
+    (Suit::Heart, "Voice"),
     (Suit::Spade, "Keys"),
     (Suit::Club, "Theme"),
 ];
+const VOICE: usize = 2;
+const KEYS: usize = 3;
 /// How wide and high the card is if there is room.
 const SIZE: egui::Vec2 = vec2(640.0, 520.0);
 
@@ -30,6 +37,8 @@ pub struct SettingsPage {
     asking: Option<Slot>,
     /// What came of the last key they chose.
     told: Option<String>,
+    /// Whether the person is writing something.
+    writing: bool,
     /// The person's own colours, before they started again with others.
     replaced: Option<Palette>,
 }
@@ -43,17 +52,32 @@ pub enum Request {
     ShowReplayFolder,
 }
 
+/// Everything that can be changed here.
+pub struct Settings<'a> {
+    pub clips: &'a mut Clips,
+    pub magic_words: &'a mut magic_words::Settings,
+    pub keys: &'a mut Keys,
+    pub theme: &'a mut Theme,
+}
+
 pub struct Around<'a> {
     pub hotkeys: &'a Hotkeys,
     /// The size of the video, which decides how large files are.
     pub size: (u32, u32),
-    pub recording: bool,
+    /// What clips can show now, and whether one is being recorded.
+    pub choices: &'a clip_menu::Choices,
+    pub listening: Listening<'a>,
 }
 
 impl SettingsPage {
     /// Whether the next key is meant for this page, and so must not do anything else.
     pub fn is_asking(&self) -> bool {
         self.asking.is_some()
+    }
+
+    /// Whether the person is trying their magic words out.
+    pub fn is_trying_words(&self) -> bool {
+        self.is_open && self.tab == VOICE
     }
 
     pub fn toggle(&mut self) {
@@ -64,9 +88,7 @@ impl SettingsPage {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        clips: &mut Clips,
-        keys: &mut Keys,
-        chosen: &mut Theme,
+        mut settings: Settings,
         around: &Around,
     ) -> Option<Request> {
         if !self.is_open {
@@ -78,9 +100,10 @@ impl SettingsPage {
             && let Some(answer) = keys::ask(ctx)
         {
             self.asking = None;
-            self.told = answered(keys, slot, answer);
+            self.told = answered(settings.keys, slot, answer);
         } else if !self.is_asking()
             && !has_menu
+            && !self.writing
             && ctx.input(|input| input.key_pressed(Key::Escape))
         {
             self.toggle();
@@ -102,10 +125,11 @@ impl SettingsPage {
                     && around_card.interact_pointer_pos().is_some_and(|at| !card.contains(at));
                 let mut tab = self.tab;
                 theme::stack(ui, card, &TABS, &mut tab, |ui, tab| {
-                    request = self.contents(ui, tab, clips, keys, chosen, around);
+                    request = self.contents(ui, tab, &mut settings, around);
                 });
                 if tab != self.tab {
                     (self.tab, self.asking, self.told) = (tab, None, None);
+                    self.writing = false;
                 }
                 if clicked {
                     self.toggle();
@@ -118,11 +142,10 @@ impl SettingsPage {
         &mut self,
         ui: &mut egui::Ui,
         tab: usize,
-        clips: &mut Clips,
-        keys: &mut Keys,
-        chosen: &mut Theme,
+        settings: &mut Settings,
         around: &Around,
     ) -> Option<Request> {
+        let Settings { clips, magic_words, keys, theme } = settings;
         let area = ui.max_rect().with_max_y(ui.max_rect().bottom() - 12.0);
         let bottom = area.with_min_y(area.bottom() - 28.0);
         ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
@@ -130,10 +153,10 @@ impl SettingsPage {
                 if ui.add(Button::new("Done").min_size(vec2(90.0, 26.0))).clicked() {
                     self.toggle();
                 }
-                if tab == 2 && !keys.are_usual() {
+                if tab == KEYS && !keys.are_usual() {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if ui.button("Reset all keys").clicked() {
-                            *keys = Keys::default();
+                            **keys = Keys::default();
                             (self.asking, self.told) = (None, None);
                         }
                     });
@@ -147,13 +170,17 @@ impl SettingsPage {
                 .auto_shrink(false)
                 .show(ui, |ui| match tab {
                     0 => clips_tab(ui, clips, around),
-                    1 => replay_tab(ui, clips, keys, around),
-                    2 => {
+                    1 => replay_tab(ui, clips, magic_words, keys, around),
+                    VOICE => {
+                        self.writing = voice_tab(ui, magic_words, clips, around);
+                        None
+                    }
+                    KEYS => {
                         self.keys_tab(ui, keys, around.hotkeys);
                         None
                     }
                     _ => {
-                        theme_tab(ui, chosen, &mut self.replaced);
+                        theme_tab(ui, theme, &mut self.replaced);
                         None
                     }
                 })
@@ -255,7 +282,10 @@ fn answered(keys: &mut Keys, slot: Slot, answer: Answer) -> Option<String> {
 
 fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Request> {
     ui.add_space(4.0);
-    ui.add_enabled_ui(!around.recording, |ui| {
+    theme::heading(ui, "What clips show");
+    clip_menu::row(ui, &mut clips.subject, around.choices);
+
+    ui.add_enabled_ui(!around.choices.recording, |ui| {
         theme::heading(ui, "Video type");
         ui.horizontal(|ui| {
             for video_type in VideoType::ALL {
@@ -285,7 +315,7 @@ fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Re
         };
         note(ui, help, false);
     });
-    if around.recording {
+    if around.choices.recording {
         note(ui, "You can change these when the recording has ended.", true);
     }
 
@@ -297,6 +327,7 @@ fn clips_tab(ui: &mut egui::Ui, clips: &mut Clips, around: &Around) -> Option<Re
 fn replay_tab(
     ui: &mut egui::Ui,
     clips: &mut Clips,
+    magic: &magic_words::Settings,
     keys: &Keys,
     around: &Around,
 ) -> Option<Request> {
@@ -323,6 +354,9 @@ fn replay_tab(
     let mut ways = vec!["Click “Save replay” in the controls".to_owned()];
     ways.extend(here.map(|key| format!("press {key} in this window")));
     ways.extend(anywhere.map(|key| format!("press {key} in any program")));
+    if magic.on && magic.deed == Deed::SaveReplay {
+        ways.push(format!("say “{}”", magic.words.trim()));
+    }
     let text = match ways.as_slice() {
         [only] => format!("{only}."),
         [first @ .., last] => format!("{}, or {last}.", first.join(", ")),
@@ -337,6 +371,141 @@ fn replay_tab(
     };
     folder(ui, &path, &mut clips.replay_folder, "Put them with the other clips")
         .map(|show| if show { Request::ShowReplayFolder } else { Request::ChooseReplayFolder })
+}
+
+/// Returns whether the person is writing the words now.
+fn voice_tab(
+    ui: &mut egui::Ui,
+    magic: &mut magic_words::Settings,
+    clips: &mut Clips,
+    around: &Around,
+) -> bool {
+    ui.add_space(4.0);
+    theme::heading(ui, "Take clips with your voice");
+    if theme::tick(ui, &mut magic.on, "Listen for my magic words").changed() && magic.on {
+        // Without it, there would be nothing to save.
+        clips.keep |= magic.deed == Deed::SaveReplay;
+    }
+    let help = "Say them while you play, and Arisurecord takes a clip for you, even when it is \
+                behind other windows. It listens only on this PC and sends nothing anywhere.";
+    note(ui, help, false);
+
+    theme::heading(ui, "My magic words");
+    let width = ui.available_width().min(300.0);
+    let text = TextEdit::singleline(&mut magic.words)
+        .hint_text("Alice, clip that")
+        .char_limit(60)
+        .desired_width(width);
+    let text = ui.add(text);
+    let help = match spoken(&magic.words).split_whitespace().count() {
+        0 => "Write what you want to say.",
+        1 => "A single word is easily heard by mistake. Two or three words work better.",
+        _ => "Choose something that you never say otherwise.",
+    };
+    note(ui, help, !text.has_focus() && spoken(&magic.words).is_empty());
+    if magic.on && !spoken(&magic.words).is_empty() {
+        heard(ui, &around.listening);
+    }
+
+    theme::heading(ui, "When I say them");
+    ui.horizontal_wrapped(|ui| {
+        theme::choose(ui, &mut magic.deed, Deed::SaveReplay, "Save what just happened");
+        theme::choose(ui, &mut magic.deed, Deed::Record, "Start or stop recording");
+    });
+    let length = length_text(clips.seconds);
+    match magic.deed {
+        Deed::Record => note(ui, "Say them once to start, and again to stop.", false),
+        Deed::SaveReplay if clips.keep => {
+            let help = format!("You get a clip of the last {length}. Change that under Replay.");
+            note(ui, &help, false);
+        }
+        Deed::SaveReplay => {
+            note(ui, "The replay buffer is off, so there is nothing to save.", true);
+            if ui.button("Turn it on").clicked() {
+                clips.keep = true;
+            }
+        }
+    }
+
+    theme::heading(ui, "What clips show");
+    clip_menu::row(ui, &mut clips.subject, around.choices);
+
+    theme::heading(ui, "How well it has to hear me");
+    ui.horizontal_wrapped(|ui| {
+        for (care, name) in
+            [(Care::Little, "Roughly"), (Care::Normal, "Normal"), (Care::Much, "Exactly")]
+        {
+            theme::choose(ui, &mut magic.care, care, name);
+        }
+    });
+    let help = match magic.care {
+        Care::Little => "It misses you less often, but sometimes takes a clip by mistake.",
+        Care::Normal => "Right for most people.",
+        Care::Much => "It hardly ever takes a clip by mistake, but you have to speak clearly.",
+    };
+    note(ui, help, false);
+
+    theme::tick(ui, &mut magic.chime, "Play a short sound when it has heard me");
+
+    if around.listening.languages.len() > 1 {
+        theme::heading(ui, "Language");
+        ui.horizontal_wrapped(|ui| {
+            theme::choose(ui, &mut magic.language, None, "Automatic");
+            for language in &around.listening.languages {
+                theme::choose(ui, &mut magic.language, Some(language.id), &language.name);
+            }
+        });
+    }
+    text.has_focus()
+}
+
+/// Whether it hears the person, and what it made of that.
+fn heard(ui: &mut egui::Ui, listening: &Listening) {
+    use microphone::Problem;
+    use speech::Status;
+    let problem = match listening.status {
+        Status::NoLanguage => Some(
+            "Windows has no speech recognition on this PC yet. In the Windows settings, open Time \
+             & language > Language & region, and add English with its speech pack.",
+        ),
+        Status::OddWords => Some("Windows does not know how to say these words. Try other ones."),
+        Status::Broken => Some("The speech recognition of Windows isn't working. Restart your PC."),
+        Status::Off | Status::Listening => match listening.microphone.problem {
+            _ if listening.trial.is_some() => None,
+            Some(Problem::NotFound) => {
+                Some("No microphone was found. Plug it in, or choose it in the Sound card below.")
+            }
+            problem => problem.map(Problem::text),
+        },
+    };
+    if listening.microphone.is_open {
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(300.0));
+            mixer::meter(ui, listening.level, true);
+        });
+    }
+    let input = listening.microphone.input.as_ref();
+    match (problem, listening.trial, input) {
+        (Some(problem), ..) => note(ui, problem, true),
+        (None, Some(Trial::Heard), _) => {
+            let text = "I heard you! When these settings are closed, that takes a clip.";
+            let title = theme::colors(ui.ctx()).on_card.title;
+            ui.label(RichText::new(text).color(title));
+        }
+        (None, Some(Trial::Almost), _) => {
+            ui.label("That was close. Say them once more, a little clearer.");
+        }
+        (None, None, Some(input)) if listening.status == Status::Listening => {
+            ui.label("Say them now to try them out.");
+            note(ui, &format!("It listens with “{}”.", input.name), false);
+        }
+        (None, None, _) => note(ui, "Starting…", false),
+    }
+    if input.is_some_and(|input| input.bluetooth) {
+        let help = "Your headset is connected by Bluetooth. While it listens, everything you hear \
+                    may sound like a phone call.";
+        note(ui, help, true);
+    }
 }
 
 /// Light, dark, or the person's own colours.
@@ -438,6 +607,7 @@ mod tests {
 
     struct Found {
         clips: Vec<Clips>,
+        magic_words: Vec<magic_words::Settings>,
         themes: Vec<Theme>,
         requests: Vec<Request>,
         asked: Vec<Slot>,
@@ -446,14 +616,34 @@ mod tests {
 
     /// Clicks everywhere on one of the tabs, one spot at a time.
     fn click_everywhere(tab: usize, start: &Clips, theme: Theme, recording: bool) -> Found {
+        click_with(tab, start, &magic_words::Settings::default(), theme, recording)
+    }
+
+    fn click_with(
+        tab: usize,
+        start: &Clips,
+        words: &magic_words::Settings,
+        theme: Theme,
+        recording: bool,
+    ) -> Found {
         let hotkeys = Hotkeys::start(|| ());
-        let (clips, themes, requests, asked) = (vec![], vec![], vec![], vec![]);
-        let mut found = Found { clips, themes, requests, asked, closed: false };
+        let mut found = Found {
+            clips: vec![],
+            magic_words: vec![],
+            themes: vec![],
+            requests: vec![],
+            asked: vec![],
+            closed: false,
+        };
+        let screens = crate::capture::screens();
+        let choices = clip_menu::Choices { screens, recording, ..Default::default() };
+        let level = mixer::Level::default();
         let ctx = egui::Context::default();
         let mut time = 0.0;
         for y in (30..530).step_by(9) {
             for x in (30..650).step_by(24) {
                 let (mut clips, mut keys, mut chosen) = (start.clone(), Keys::default(), theme);
+                let mut magic_words = words.clone();
                 let mut page = SettingsPage { is_open: true, tab, ..Default::default() };
                 let mut request = None;
                 let mut frame = |events| {
@@ -466,9 +656,27 @@ mod tests {
                         time: Some(time),
                         ..Default::default()
                     };
-                    let around = Around { hotkeys: &hotkeys, size: (1920, 1080), recording };
+                    let language = |id, name: &str| speech::Language { id, name: name.into() };
+                    let around = Around {
+                        hotkeys: &hotkeys,
+                        size: (1920, 1080),
+                        choices: &choices,
+                        listening: Listening {
+                            status: speech::Status::Listening,
+                            languages: vec![language(0x409, "English"), language(0x407, "Deutsch")],
+                            microphone: microphone::Status { is_open: true, ..Default::default() },
+                            level: &level,
+                            trial: None,
+                        },
+                    };
                     ctx.run_ui(input, |ui| {
-                        let new = page.show(ui.ctx(), &mut clips, &mut keys, &mut chosen, &around);
+                        let settings = Settings {
+                            clips: &mut clips,
+                            magic_words: &mut magic_words,
+                            keys: &mut keys,
+                            theme: &mut chosen,
+                        };
+                        let new = page.show(ui.ctx(), settings, &around);
                         request = new.or(request);
                     })
                     .textures_delta
@@ -485,6 +693,9 @@ mod tests {
                 frame(vec![button(false)]);
                 if clips != *start && !found.clips.contains(&clips) {
                     found.clips.push(clips);
+                }
+                if magic_words != *words && !found.magic_words.contains(&magic_words) {
+                    found.magic_words.push(magic_words);
                 }
                 if chosen != theme && !found.themes.contains(&chosen) {
                     found.themes.push(chosen);
@@ -512,6 +723,7 @@ mod tests {
             assert!(any(&found, &|clips| clips.quality == quality));
         }
         assert!(any(&found, &|clips| clips.fps == 30));
+        assert!(any(&found, &|clips| clips.subject == crate::capture::Subject::Viewer));
         assert!(any(&found, &|clips| clips.folder.is_none()));
         assert_eq!(found.requests, [Request::ChooseFolder, Request::ShowFolder]);
         assert!(found.closed);
@@ -529,7 +741,7 @@ mod tests {
         assert_eq!(found.requests, [Request::ChooseReplayFolder, Request::ShowReplayFolder]);
 
         // The rest of the keys can be reached by scrolling.
-        let found = click_everywhere(2, &start, Theme::default(), false);
+        let found = click_everywhere(KEYS, &start, Theme::default(), false);
         for action in Action::EVERYWHERE {
             assert!(found.asked.contains(&Slot::here(action)), "{action:?}");
             assert_eq!(found.asked.contains(&Slot::anywhere(action)), action.works_anywhere());
@@ -545,17 +757,35 @@ mod tests {
             own.choose(Kind::Own);
             (dark, own)
         };
-        let themes = click_everywhere(3, &Clips::default(), light, false).themes;
+        let themes = click_everywhere(4, &Clips::default(), light, false).themes;
         assert_eq!(themes, [dark, own]);
 
         // From there the way back is as short, and everything can start again with the dark ones.
         let from_dark = Theme { own: Some(Palette::DARK), ..own };
-        let themes = click_everywhere(3, &Clips::default(), own, false).themes;
+        let themes = click_everywhere(4, &Clips::default(), own, false).themes;
         for theme in
             [Theme { kind: Kind::Light, ..own }, Theme { kind: Kind::Dark, ..own }, from_dark]
         {
             assert!(themes.contains(&theme), "{theme:?}");
         }
+    }
+
+    #[test]
+    fn magic_words_can_be_set_up() {
+        let (usual, clips) = (magic_words::Settings::default(), Clips::default());
+        let found = click_with(VOICE, &clips, &usual, Theme::default(), false);
+        let on = magic_words::Settings { on: true, ..usual.clone() };
+        let record = magic_words::Settings { deed: Deed::Record, ..usual.clone() };
+        assert!(found.magic_words.contains(&on) && found.magic_words.contains(&record));
+        // Switching it on also keeps the last moments, or there would be nothing to save.
+        assert!(found.clips.contains(&Clips { keep: true, ..clips.clone() }));
+        let subject = crate::capture::Subject::Viewer;
+        assert!(found.clips.contains(&Clips { subject, ..clips.clone() }));
+
+        // For a recording that is not needed.
+        let found = click_with(VOICE, &clips, &record, Theme::default(), true);
+        assert!(found.magic_words.contains(&magic_words::Settings { on: true, ..record }));
+        assert_eq!(found.clips, [], "a recording is running");
     }
 
     #[test]

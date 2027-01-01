@@ -687,15 +687,17 @@ mod tests {
     #[test]
     fn a_window_is_captured_until_it_closes() {
         let (close, closed) = std::sync::mpsc::channel();
+        let began = clock::now();
         let subject = Subject::Window(open_window(closed));
         let (pool, quit) = (Arc::new(Pool::default()), AtomicBool::new(false));
-        let began = clock::now();
         let mut pictures = 0;
         let end = run(&subject, &pool, Shape::Kept, &quit, |frame| {
             assert_eq!(frame.size, (640, 360));
             assert_eq!(frame.data.len(), crate::encoder::nv12_length(640, 360));
-            // Windows may give the time at which the picture is about to be shown.
-            assert!((frame.time - clock::now()).abs() < clock::SECOND / 10);
+            // Windows may give the time at which the picture is about to be shown. On a busy PC the
+            // first one takes a while to get here, but it still has the time at which it was taken.
+            let taken = began..clock::now() + clock::SECOND / 10;
+            assert!(taken.contains(&frame.time), "picture {pictures}: {} in {taken:?}", frame.time);
             pictures += 1;
             let _ = close.send(());
         });

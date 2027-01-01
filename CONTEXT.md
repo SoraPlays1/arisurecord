@@ -72,6 +72,10 @@ _Avoid_: Instant replay, history, cache
 A Clip saved from the Replay Buffer, so it shows what happened before the user asked for it.
 _Avoid_: Highlight, moment
 
+**Magic Words**:
+Words that the user has chosen and says out loud to get a Clip without touching anything. Saying them either saves a Replay, or starts and ends a recording.
+_Avoid_: Voice command, hotword, trigger, prompt, Voice
+
 **Library**:
 The page with all of the user's Clips, where they are watched, renamed, deleted and edited.
 _Avoid_: Gallery, collection, media

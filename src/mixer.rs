@@ -177,7 +177,7 @@ pub fn inputs<'a>(
 }
 
 /// A row of hearts that light up as it gets louder.
-fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
+pub fn meter(ui: &mut egui::Ui, level: &Level, on: bool) {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
     let painter = ui.painter();
     let colors = theme::colors(ui.ctx());

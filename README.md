@@ -14,6 +14,7 @@ Shows your capture card's picture and sound on your PC. It is a lightweight alte
 - Lets you put your own pictures on the screen, such as a logo or a drawing
 - Records clips of the game, a whole screen or any window, with your voice and your friends' voices
 - Keeps the last moments ready in a replay buffer, so you can save something great after it happened
+- Takes a clip when you say your own magic words, such as "Alice, clip that"
 - Has a library where you watch your clips, trim and cut them, put them together, and add text, pictures and music
 - Lets you choose your own keys
 - Updates itself with one click
@@ -169,6 +170,8 @@ Click **Record my whole screen** on the Controls card. The clip shows everything
 - **Main screen:** everything you see on your main screen, with everything your PC plays.
 - **Other…:** another screen, or a single window such as your browser, with the sound of its program.
 
+The settings have the same choice. Click **Settings**, then **Clips**, and look for **What clips show**. It counts for every clip, whether you record, save a replay or say your magic words.
+
 #### Record your whole screen with the game on it
 
 1. Put the Arisurecord window on your main screen.
@@ -190,7 +193,7 @@ Click the microphone or the speaker of a sound to leave it out. You can do that 
 
 Click **Add a sound…** for another microphone or for a single program. To have only your friends without the rest of your PC, switch **Desktop** off and add **Discord**. A program appears in the list while it plays sound. To remove a sound, click its wheel, then **Remove**.
 
-Arisurecord listens to your microphone the whole time it is open, so that the hearts always show how loud you are. What it hears is only kept while you record or while the replay buffer is on. Click the microphone to switch it off. A Bluetooth headset is different: its microphone makes everything sound like a telephone, so Arisurecord only listens to it while you make clips.
+Arisurecord listens to your microphone the whole time it is open, so that the hearts always show how loud you are. What it hears is only kept while you record or while the replay buffer is on. Click the microphone to switch it off. A Bluetooth headset is different: its microphone makes everything sound like a telephone, so Arisurecord only listens to it while you make clips or while it listens for your magic words.
 
 The added sounds only go into clips. Arisurecord never plays them, so friends in Discord hear you through Discord alone.
 
@@ -200,6 +203,22 @@ There are two ways to make a clip, and you can use both at the same time:
 
 - **Record:** press R to start, and R again to stop and save.
 - **Replay buffer:** click **Replay: off** to turn it on. From then on, Arisurecord keeps the last moments in memory. When something good happens, press C, and it is saved from before you pressed the key. Until then, nothing is written to your disk.
+
+#### Take clips with your voice
+
+1. Click **Settings** on the Controls card, then **Voice**.
+2. Turn on **Listen for my magic words**.
+3. Write down what you want to say, such as "Alice, clip that". Two or three words that you never say otherwise work best.
+4. Say them. When the settings show "I heard you!", they work.
+5. Choose what happens when you say them. **Save what just happened** makes a clip of the last moments and turns the replay buffer on. **Start or stop recording** starts a recording, and ends it when you say them again.
+6. Choose what the clip shows: one of your screens, only Arisurecord, or one window.
+
+Then close the settings and play. Arisurecord can be behind your game or minimised. You hear two quiet notes when it has heard you, and the bar at the bottom says what it is listening for.
+
+- If it often misses you, choose **Roughly**. If it takes clips that you did not ask for, choose **Exactly**, or longer words.
+- It uses the speech recognition that is part of Windows. That works without the internet, and nothing you say leaves your PC. English is there on most PCs. For other languages, add their speech pack in Windows under **Settings > Time & language > Language & region**.
+- It listens to the microphone from your Sound card, even while you leave that microphone out of your clips. If you have more than one, it uses the first that is switched on.
+- Anyone your microphone can hear can say the words too, including friends on your speakers.
 
 #### Choose the video type, the quality and the folder
 
@@ -258,6 +277,8 @@ Friends hear what Arisurecord plays, so muting Arisurecord probably mutes it for
 | A program is black in Arisurecord or in a clip | Some programs, such as film services, do not allow it. |
 | A clip of a window has no sound, or **Desktop** stays silent | Older versions of Windows 10 cannot tell programs apart. Install the Windows updates, or record the whole screen instead. |
 | There is a yellow line around a window or screen while it is recorded | Windows 10 draws it to show that something is being recorded. |
+| It does not hear my magic words | Open **Settings**, then **Voice**, and say them. If the hearts stay dark, choose another microphone on the Sound card. If they light up, choose **Roughly** or other words. |
+| "Windows has no speech recognition on this PC yet" | In Windows, open **Settings > Time & language > Language & region** and add English with its speech pack. |
 | Ctrl+Shift+F9 or Ctrl+Shift+F10 does nothing | Another program uses the same keys. Click **Settings**, then **Keys**, and choose others. |
 | "This clip can't be read" | Windows cannot play that video, or the file is damaged. If it plays in another program, save it there as an MP4. |
 | The card is not in the list | Unplug it and plug it back in. Some older internal cards use their own drivers and [are not supported](docs/adr/0002-media-foundation-only.md). |

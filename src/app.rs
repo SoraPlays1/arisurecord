@@ -33,6 +33,7 @@ use crate::keys::{Action, Keys};
 use crate::layout::{Layout, Picture, Scene, Shape, Spot, arrange, fit, part};
 use crate::layout_menu::{self, Choices, Request};
 use crate::library_page::{self, LibraryPage};
+use crate::magic_words::{self, MagicWords};
 use crate::microphone;
 use crate::mixer::{self, Level};
 use crate::modes::{Mode, menu_modes};
@@ -85,6 +86,7 @@ struct Settings {
     effects: Effects,
     layout: Layout,
     clips: Clips,
+    magic_words: magic_words::Settings,
     keys: Keys,
     theme: Theme,
     voices: Vec<Voice>,
@@ -127,6 +129,7 @@ impl Default for Settings {
             effects: Effects::default(),
             layout: Layout::default(),
             clips: Clips::default(),
+            magic_words: magic_words::Settings::default(),
             keys: Keys::default(),
             theme: Theme::default(),
             voices: Voice::usual(),
@@ -166,6 +169,7 @@ pub struct App {
     before_card: Option<Exhibit>,
     audio: Audio,
     voices: Voices,
+    magic_words: MagicWords,
     /// How loud the game is.
     level: Level,
     screen: Screen,
@@ -260,6 +264,7 @@ impl App {
             before_card: None,
             audio: Audio::start(None, settings.volume, settings.muted, wake())?,
             voices: Voices::start(settings.voices.clone(), wake())?,
+            magic_words: MagicWords::start(wake())?,
             level: Level::default(),
             screen: Screen::new(&gpu.device),
             camera: None,
@@ -576,8 +581,7 @@ impl App {
             false => ("Capture card: off", "Shows the card here and plays its sound"),
         };
         row(ui, &[(Action::Card, state, shows_card, help)]);
-        let settings =
-            (Action::Settings, "Settings", false, "Video type, folders, keys and colors");
+        let settings = (Action::Settings, "Settings", false, "Clips, your voice, keys and colors");
         let library = (Action::Library, "Library", false, "Watch and edit your clips");
         let full = (Action::FullScreen, "Full screen", false, "The same as a double-click");
         row(ui, &[library, settings, full]);
@@ -593,7 +597,7 @@ impl App {
         };
         let inks = theme::colors(ui.ctx()).on_floor;
         let version = format!("Arisurecord {}", env!("CARGO_PKG_VERSION"));
-        write(area.left_center(), Align2::LEFT_CENTER, version, inks.text);
+        let version = write(area.left_center(), Align2::LEFT_CENTER, version, inks.text);
         let mode = status.mode.map_or("No picture".into(), |mode| mode.label());
         let end = write(area.right_center(), Align2::RIGHT_CENTER, mode, inks.text).left();
         let (time, color) = match self.recorder.recording() {
@@ -604,6 +608,16 @@ impl App {
         let text = format!("REC  {}", clock_text(time));
         let text = write(at, Align2::RIGHT_CENTER, text, color);
         Suit::Heart.paint(painter, text.left_center() - vec2(10.0, 0.0), 10.0, color);
+        if self.magic_words.is_listening() {
+            let words = self.settings.magic_words.words.trim();
+            let text = format!("Listening for “{words}”");
+            let text = painter.layout_no_wrap(text, FontId::proportional(11.0), inks.text);
+            let at = pos2(version.right() + 20.0, area.center().y - text.size().y / 2.0);
+            // Long ones have no room in a small window.
+            if at.x + text.size().x < end - 110.0 {
+                painter.galley(at, text, inks.text);
+            }
+        }
     }
 
     /// Listens to the voices, and tells about problems during a recording.
@@ -623,6 +637,21 @@ impl App {
         });
         if let Some(problem) = problem {
             self.tell(ClipNews::Problem(problem.into()));
+        }
+    }
+
+    /// Listens for the magic words, and takes a clip when they are said.
+    fn refresh_magic_words(&mut self, ctx: &egui::Context) {
+        let around = magic_words::Around {
+            microphone: self.voices.microphone(),
+            card: self.sound_card.clone(),
+            game: self.audio.status().input,
+            recording: self.recorder.recording().is_some(),
+            // Somebody who plays in another window has only forgotten to close the settings.
+            trying: self.settings_page.is_trying_words() && ctx.input(|input| input.focused),
+        };
+        if let Some(action) = self.magic_words.refresh(ctx, &self.settings.magic_words, around) {
+            self.act(ctx, action);
         }
     }
 
@@ -1015,16 +1044,25 @@ impl App {
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         use settings_page::Request;
+        if !self.settings_page.is_open {
+            return;
+        }
         let game = self.screen.image().map_or(vec2(1920.0, 1080.0), |(_, size)| size);
         let screen = self.settings.clips.subject.screen_size();
+        let choices = open_now(&mut self.clip_choices);
+        choices.recording = self.recorder.recording().is_some();
+        choices.voices = self.voices.names();
         let around = settings_page::Around {
             hotkeys: &self.hotkeys,
             size: screen.unwrap_or_else(|| ClipView::size_for(game)),
-            recording: self.recorder.recording().is_some(),
+            choices,
+            listening: self.magic_words.listening(),
         };
-        let Settings { clips, keys, theme, .. } = &mut self.settings;
+        let Settings { clips, magic_words, keys, theme, .. } = &mut self.settings;
         let before = *theme;
-        let request = self.settings_page.show(ctx, clips, keys, theme, &around);
+        let changeable = settings_page::Settings { clips, magic_words, keys, theme };
+        let request = self.settings_page.show(ctx, changeable, &around);
+        let Settings { clips, theme, .. } = &self.settings;
         if *theme != before {
             theme::paint(ctx, self.handle, &theme.palette());
             ctx.request_repaint();
@@ -1401,6 +1439,7 @@ impl eframe::App for App {
             self.refresh_library(ctx, gpu);
         }
         self.refresh_voices();
+        self.refresh_magic_words(ctx);
         self.shortcuts(ctx);
         self.refresh_silence();
     }

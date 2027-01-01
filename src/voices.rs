@@ -256,6 +256,16 @@ impl Voices {
         self.lines.iter().any(|line| line.voice.on && is_microphone(line))
     }
 
+    /// The microphone that the person speaks into, even if they leave it out of clips.
+    pub fn microphone(&self) -> SoundChoice {
+        let choice = |line: &Line| match &line.voice.source {
+            Source::Microphone(choice) => Some(choice.clone()),
+            _ => None,
+        };
+        let in_clips = self.lines.iter().filter(|line| line.voice.on).find_map(choice);
+        in_clips.or_else(|| self.lines.iter().find_map(choice)).unwrap_or_default()
+    }
+
     /// The names of all that are added to a clip now.
     pub fn names(&self) -> Vec<String> {
         let goes_in = |line: &&Line| match line.voice.source {

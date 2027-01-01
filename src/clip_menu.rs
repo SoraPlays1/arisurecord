@@ -8,6 +8,8 @@ use crate::capture::{Screen, Subject, Window};
 use crate::layout_menu::note;
 use crate::theme;
 
+const AFTERWARDS: &str = "You can change this when the recording has ended.";
+
 /// What can be recorded now.
 #[derive(Default)]
 pub struct Choices {
@@ -26,28 +28,62 @@ pub fn panel(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
         // Changing it halfway would put two different things into one clip.
         ui.add_enabled_ui(!choices.recording, |ui| subjects(ui, subject, choices));
         if choices.recording {
-            note(ui, "You can change this when the recording has ended.", false);
+            note(ui, AFTERWARDS, false);
         }
     });
+}
+
+/// The same for the settings, where everything but the windows has room next to each other.
+pub fn row(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
+    ui.add_enabled_ui(!choices.recording, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for screen in &choices.screens {
+                theme::choose(ui, subject, Subject::of_screen(&screen.device), &screen.name);
+            }
+            theme::choose(ui, subject, Subject::Viewer, "Only Arisurecord");
+            let chosen = match &*subject {
+                Subject::Window(window) => Some(window.title.clone()),
+                _ => None,
+            };
+            let name = chosen.as_deref().unwrap_or("One window…");
+            let button = egui::Button::new(name).selected(chosen.is_some()).truncate();
+            let width: f32 = if chosen.is_some() { 240.0 } else { 120.0 };
+            let size = egui::vec2(width.min(ui.available_width()), ui.spacing().interact_size.y);
+            let button = ui.add_sized(size, button);
+            egui::Popup::from_toggle_button_response(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_max_width(330.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    theme::heading(ui, "Which window");
+                    if windows(ui, subject, choices) {
+                        ui.close();
+                    }
+                });
+        });
+    });
+    let help = about(subject, choices);
+    note(ui, if choices.recording { AFTERWARDS } else { &help }, choices.recording);
 }
 
 fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
     theme::heading(ui, "What to record");
     // Long titles of web pages are cut short.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-    let mut picked = None;
-    let mut line = |ui: &mut egui::Ui, chosen: bool, name: &str, subject: Subject| {
-        if theme::option(ui, chosen, name).clicked() && !chosen {
-            picked = Some(subject);
-        }
-    };
-    line(ui, *subject == Subject::Viewer, "Arisurecord", Subject::Viewer);
+    theme::choose(ui, subject, Subject::Viewer, "Arisurecord");
     for screen in &choices.screens {
-        let this = Subject::of_screen(&screen.device);
-        line(ui, *subject == this, &screen.name, this);
+        theme::choose(ui, subject, Subject::of_screen(&screen.device), &screen.name);
     }
     ui.add_space(4.0);
     ui.label("Or one window:");
+    windows(ui, subject, choices);
+    ui.style_mut().wrap_mode = None;
+    note(ui, &about(subject, choices), false);
+}
+
+/// The windows of other programs. Returns whether another one was chosen.
+fn windows(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) -> bool {
+    let mut picked = None;
     let chosen = match &*subject {
         Subject::Window(window) => Some(window),
         _ => None,
@@ -59,16 +95,24 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for window in &choices.windows {
-                line(ui, is_chosen(window), &window.title, Subject::Window(window.clone()));
+                let chosen = is_chosen(window);
+                if theme::option(ui, chosen, &window.title).clicked() && !chosen {
+                    picked = Some(Subject::Window(window.clone()));
+                }
             }
             if choices.windows.is_empty() {
                 note(ui, "No other windows are open.", false);
             }
         });
+    let is_new = picked.is_some();
     if let Some(picked) = picked {
         *subject = picked;
     }
-    ui.style_mut().wrap_mode = None;
+    is_new
+}
+
+/// What a clip of this has in it.
+fn about(subject: &Subject, choices: &Choices) -> String {
     let help = match subject {
         Subject::Viewer => {
             "What Arisurecord shows and its sound, with your camera, layout and pictures, but \
@@ -85,7 +129,7 @@ fn subjects(ui: &mut egui::Ui, subject: &mut Subject, choices: &Choices) {
         [only] => format!("{only} is added."),
         [first @ .., last] => format!("{} and {last} are added.", first.join(", ")),
     };
-    note(ui, &format!("{help} {voices}"), false);
+    format!("{help} {voices}")
 }
 
 /// Reads well after "the last".
